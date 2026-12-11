@@ -1,0 +1,161 @@
+name: Release Desktop Builds
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  PYTHON_VERSION: "3.12"
+
+jobs:
+  test:
+    name: Python tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+          cache-dependency-path: python/requirements.txt
+
+      - name: Install dependencies
+        run: python -m pip install -r python/requirements.txt
+
+      - name: Run tests
+        run: python -m unittest discover -s tests/python -t tests/python -v
+
+  linux:
+    name: Linux AppImage (x86_64)
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+          cache-dependency-path: python/requirements.txt
+
+      - name: Install system packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            python3-tk tk8.6 desktop-file-utils xvfb xauth
+
+      - name: Install appimagetool
+        run: |
+          curl -fL --retry 3 -o /tmp/appimagetool \
+            https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
+          sudo install -m 0755 /tmp/appimagetool /usr/local/bin/appimagetool
+
+      - name: Build AppImage
+        env:
+          PYTHON: python
+          APPIMAGETOOL: /usr/local/bin/appimagetool
+          VERSION: ${{ github.ref_type == 'tag' && github.ref_name || github.sha }}
+        run: bash packaging/build_linux_appimage.sh
+
+      - name: Smoke test (GUI must still be running after 15s)
+        run: |
+          set +e
+          APPIMAGE_EXTRACT_AND_RUN=1 xvfb-run -a \
+            timeout --kill-after=5 15 ./dist/iOS-Cloak-linux-x86_64.AppImage
+          code=$?
+          set -e
+          if [ "$code" -ne 124 ]; then
+            echo "::error::AppImage exited early with code $code"
+            exit 1
+          fi
+          echo "AppImage started and stayed up until the timeout."
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: iOS-Cloak-linux-x86_64.AppImage
+          path: dist/iOS-Cloak-linux-x86_64.AppImage
+          if-no-files-found: error
+
+  windows:
+    name: Windows portable exe (x64)
+    needs: test
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          architecture: x64
+          cache: pip
+          cache-dependency-path: python/requirements.txt
+
+      - name: Build portable exe
+        shell: pwsh
+        run: ./packaging/build_windows_exe.ps1 -Python python
+
+      - name: Smoke test (GUI must still be running after 20s)
+        shell: pwsh
+        run: |
+          $proc = Start-Process -FilePath "dist\iOS-Cloak-windows-x64.exe" -PassThru
+          Start-Sleep -Seconds 20
+          if ($proc.HasExited) {
+            Write-Output "::error::Executable exited early with code $($proc.ExitCode)"
+            exit 1
+          }
+          # /T also stops the onefile bootloader's child process.
+          taskkill /F /T /PID $proc.Id | Out-Null
+          Write-Output "Executable started and stayed up for 20s."
+          exit 0
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: iOS-Cloak-windows-x64.exe
+          path: dist/iOS-Cloak-windows-x64.exe
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [linux, windows]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Generate checksums
+        working-directory: dist
+        run: sha256sum iOS-Cloak-linux-x86_64.AppImage iOS-Cloak-windows-x64.exe | tee SHA256SUMS.txt
+
+      - name: Create release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/iOS-Cloak-linux-x86_64.AppImage
+            dist/iOS-Cloak-windows-x64.exe
+            dist/SHA256SUMS.txt
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          prerelease: ${{ contains(github.ref_name, '-') }}

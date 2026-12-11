@@ -5,6 +5,7 @@
  * Everything runs locally in the browser tab; nothing is uploaded.
  */
 import { inspectIpa, patchIpa } from './ipa-patcher.js';
+import { openIconEditor } from './icon-editor.js';
 
 /* -------------------------------------------------------------------------- */
 /* DOM                                                                        */
@@ -61,6 +62,22 @@ const el = {
   iconInfo: $('#icon-info'),
   iconRemove: $('#icon-remove'),
   iconChooseLabel: $('#icon-choose-label'),
+  iconEdit: $('#icon-edit'),
+
+  templateBtn: $('#template-btn'),
+  templateInput: $('#template-input'),
+  tplDialog: $('#template-dialog'),
+  tplForm: $('#template-form'),
+  tplClose: $('#tpl-close'),
+  tplCancel: $('#tpl-cancel'),
+  tplApply: $('#tpl-apply'),
+  tplToggleAll: $('#tpl-toggle-all'),
+  tplIcon: $('#tpl-icon'),
+  tplName: $('#tpl-name'),
+  tplBundle: $('#tpl-bundle'),
+  tplFile: $('#tpl-file'),
+  tplClone: $('#tpl-c-clone'),
+  tplSubClone: $('#tpl-sub-clone'),
 
   optStripExt: $('#opt-strip-ext'),
   optFiles: $('#opt-files'),
@@ -113,6 +130,8 @@ const state = {
   iconFile: null,      // custom icon File
   iconUrl: null,       // object URL for custom icon preview
   iconDims: null,      // { w, h }
+  template: null,      // { meta, fileName, iconOk } for the "Copy from another .ipa" dialog
+  editingIcon: false,
   resultUrl: null,     // object URL of the patched blob
   resultShareFile: null,
   builtSignature: null,
@@ -217,12 +236,51 @@ function loadImage(src) {
   });
 }
 
+/** Decode a `data:` URL into a File without a network round-trip. */
+function dataUrlToFile(dataUrl, filename) {
+  const match = /^data:([^;,]*)((?:;[^;,]*)*?),(.*)$/s.exec(dataUrl || '');
+  if (!match) throw new Error('Invalid image data URL.');
+  const mime = match[1] || 'image/png';
+  const isBase64 = /;base64/i.test(match[2]);
+  let bytes;
+  if (isBase64) {
+    const bin = atob(match[3]);
+    bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  } else {
+    bytes = new TextEncoder().encode(decodeURIComponent(match[3]));
+  }
+  return new File([bytes], filename, { type: mime, lastModified: Date.now() });
+}
+
+function iconFilenameFor(name) {
+  const base = (name || 'app').replace(/[^\w.-]+/g, '_').replace(/^_+|_+$/g, '') || 'app';
+  return `${base}-icon.png`;
+}
+
+/** Briefly highlight elements that were just filled in programmatically. */
+function flash(...nodes) {
+  for (const node of nodes) {
+    if (!node) continue;
+    node.classList.remove('is-flash');
+    void node.offsetWidth;
+    node.classList.add('is-flash');
+    setTimeout(() => node.classList.remove('is-flash'), 1500);
+  }
+}
+
+function setButtonLoading(btn, on) {
+  btn.classList.toggle('is-loading', on);
+  const spinner = $('.spinner', btn);
+  if (spinner) spinner.hidden = !on;
+}
+
 /**
  * Fill an `.app-icon` container (img + placeholder) with an image or a
  * lettered gradient placeholder. Falls back automatically if the image fails
  * to decode (e.g. Apple's CgBI-optimized PNGs, which browsers can't render).
  */
-function paintIcon(container, src, name, onFail) {
+function paintIcon(container, src, name, onFail, onLoad) {
   const img = $('img', container);
   const ph = $('.app-icon__placeholder', container);
   ph.textContent = initialOf(name);
@@ -232,13 +290,19 @@ function paintIcon(container, src, name, onFail) {
     img.removeAttribute('src');
     return;
   }
-  if (img.getAttribute('src') === src && !img.hidden) return;
+  if (img.getAttribute('src') === src && !img.hidden) {
+    if (onLoad) onLoad();
+    return;
+  }
   img.onerror = () => {
     img.hidden = true;
     img.removeAttribute('src');
     if (onFail) onFail();
   };
-  img.onload = () => { img.hidden = false; };
+  img.onload = () => {
+    img.hidden = false;
+    if (onLoad) onLoad();
+  };
   img.hidden = false;
   img.src = src;
 }
@@ -303,6 +367,8 @@ async function loadIpa(file) {
 
     state.file = file;
     state.meta = meta;
+    state.template = null;
+    closeTemplateDialog();
     resetResult();
     clearIcon({ silent: true });
     renderMeta();
@@ -333,10 +399,15 @@ function renderMeta() {
   const m = state.meta;
   const name = m.appName || m.executableName || 'Untitled app';
 
-  state.metaIconOk = Boolean(m.iconDataUrl);
+  state.metaIconOk = false;
   paintIcon(el.metaIcon, m.iconDataUrl, name, () => {
     state.metaIconOk = false;
     updatePreview();
+    updateIconActions();
+  }, () => {
+    state.metaIconOk = true;
+    updatePreview();
+    updateIconActions();
   });
 
   el.metaName.textContent = name;
@@ -600,6 +671,7 @@ function onFormChange() {
   const options = collectOptions();
   renderChanges(options);
   updatePreview();
+  updateIconActions();
   el.patchBtn.disabled = state.busy || Boolean(invalid);
 
   if (!el.resultCard.hidden) {
@@ -716,6 +788,63 @@ function clearIcon({ silent = false } = {}) {
 const DEFAULT_ICON_INFO = el.iconInfo.innerHTML;
 
 /* -------------------------------------------------------------------------- */
+/* Icon photo editor (./icon-editor.js)                                       */
+/* -------------------------------------------------------------------------- */
+
+/** The image the editor would start from: the custom icon, else the IPA's own icon. */
+function editableIconSource() {
+  if (state.iconFile) return state.iconFile;
+  const m = state.meta;
+  if (m && m.iconDataUrl && state.metaIconOk) {
+    return dataUrlToFile(m.iconDataUrl, iconFilenameFor(m.appName || m.executableName));
+  }
+  return null;
+}
+
+function updateIconActions() {
+  const canEdit = Boolean(state.meta) &&
+    (Boolean(state.iconFile) || (Boolean(state.meta.iconDataUrl) && state.metaIconOk));
+  el.iconEdit.disabled = !canEdit || state.busy || state.editingIcon;
+  el.iconEdit.title = canEdit
+    ? (state.iconFile ? 'Crop, zoom or draw on your custom icon' : 'Start from the app’s current icon')
+    : 'Choose an image (or load an .ipa with a readable icon) to edit it';
+}
+
+async function editIcon() {
+  if (state.editingIcon || state.busy) return;
+  let source;
+  try {
+    source = editableIconSource();
+  } catch (err) {
+    showError('Couldn’t open the icon', errorMessage(err));
+    return;
+  }
+  if (!source) return;
+
+  state.editingIcon = true;
+  setButtonLoading(el.iconEdit, true);
+  updateIconActions();
+  try {
+    const appName = valueOf('appName') || (state.meta && state.meta.appName) || '';
+    const edited = await openIconEditor(source, { appName });
+    if (edited instanceof Blob) {
+      const file = edited instanceof File
+        ? edited
+        : new File([edited], iconFilenameFor(appName), { type: edited.type || 'image/png', lastModified: Date.now() });
+      await setIcon(file);
+      flash(el.iconPreviewImg.parentElement);
+    }
+  } catch (err) {
+    console.error(err);
+    showError('Icon editor failed', errorMessage(err));
+  } finally {
+    state.editingIcon = false;
+    setButtonLoading(el.iconEdit, false);
+    updateIconActions();
+  }
+}
+
+/* -------------------------------------------------------------------------- */
 /* Home screen preview                                                        */
 /* -------------------------------------------------------------------------- */
 
@@ -784,7 +913,10 @@ function setBusy(on) {
   el.form.setAttribute('aria-busy', String(on));
   el.changeIpa.classList.toggle('is-disabled', on);
   el.ipaInput2.disabled = on;
+  el.templateBtn.classList.toggle('is-disabled', on);
+  el.templateInput.disabled = on;
   el.patchBtn.disabled = on;
+  updateIconActions();
   el.patchBtnLabel.textContent = on ? 'Building…' : 'Build patched .ipa';
   const icon = $('.icon', el.patchBtn);
   let spinner = $('.spinner', el.patchBtn);
@@ -926,6 +1058,204 @@ async function shareResult() {
 }
 
 /* -------------------------------------------------------------------------- */
+/* Template copier ("Copy from another .ipa…")                                */
+/* -------------------------------------------------------------------------- */
+
+/** Rows in the template dialog. `key` matches the tpl-c-* / tpl-v-* element ids. */
+const TPL_TEXT_KEYS = ['appName', 'bundleId', 'version', 'buildNumber', 'minimumOsVersion'];
+const TPL_KEYS = [...TPL_TEXT_KEYS, 'icon', 'fileSharing'];
+/** Rows ticked by default when available. Bundle ID is opt-in: it changes install behaviour. */
+const TPL_DEFAULT_ON = new Set(['appName', 'icon', 'version', 'buildNumber', 'minimumOsVersion', 'fileSharing']);
+
+const tplCheck = (key) => $(`#tpl-c-${key}`);
+const tplValue = (key) => $(`#tpl-v-${key}`);
+const tplRow = (key) => $(`.tpl-row[data-copy="${key}"]`);
+
+async function loadTemplate(file) {
+  if (!file || !state.meta || state.busy || state.loading) return;
+  hideError();
+  if (isProbablyImage(file)) {
+    showError('That’s an image, not an .ipa',
+      'Pick another .ipa to copy settings from. To use an image as the icon, choose it in the App icon section.');
+    return;
+  }
+  state.loading = true;
+  el.templateBtn.classList.add('is-disabled');
+  setButtonLoading(el.templateBtn, true);
+  try {
+    const buffer = await file.arrayBuffer();
+    const head = new Uint8Array(buffer, 0, Math.min(4, buffer.byteLength));
+    if (head.length < 4 || head[0] !== 0x50 || head[1] !== 0x4b) {
+      throw new UserError('Not a valid .ipa', `“${file.name}” isn’t a ZIP archive, so it can’t be used as a template.`);
+    }
+    const meta = await inspectIpa(buffer);
+    if (!meta || typeof meta !== 'object') throw new Error('The engine returned no metadata.');
+
+    let iconOk = false;
+    if (meta.iconDataUrl) {
+      try { await loadImage(meta.iconDataUrl); iconOk = true; } catch { iconOk = false; }
+    }
+    state.template = { meta, fileName: file.name, fileSize: file.size, iconOk };
+    renderTemplateDialog();
+    openTemplateDialog();
+  } catch (err) {
+    if (!(err instanceof UserError)) console.error(err);
+    showError(err.title || 'Couldn’t read the template .ipa', errorMessage(err));
+  } finally {
+    state.loading = false;
+    el.templateBtn.classList.remove('is-disabled');
+    setButtonLoading(el.templateBtn, false);
+    el.templateInput.value = '';
+  }
+}
+
+/** What the form would hold after copying `key` (text keys only). */
+function templateTargetValue(key) {
+  const t = state.template.meta;
+  const v = (t[key] || '').trim();
+  if (key === 'bundleId' && v && el.tplClone.checked) return `${v}.clone`;
+  return v;
+}
+
+/** @returns {{ available: boolean, text: string }} */
+function describeTemplateRow(key) {
+  const tpl = state.template;
+  const t = tpl.meta;
+
+  if (TPL_TEXT_KEYS.includes(key)) {
+    const target = templateTargetValue(key);
+    if (!target) return { available: false, text: 'Not set in this .ipa' };
+    const current = el[key].value.trim();
+    if (target === current) return { available: false, text: `Already “${current}”` };
+    if (key === 'bundleId' && !BUNDLE_CHARS_RE.test(target)) {
+      return { available: false, text: `“${target}” isn’t a valid bundle ID` };
+    }
+    return { available: true, text: current ? `${current} → ${target}` : target };
+  }
+
+  if (key === 'icon') {
+    if (!t.iconDataUrl) return { available: false, text: 'No readable icon in this .ipa (it only lives in Assets.car)' };
+    if (!tpl.iconOk) return { available: false, text: 'This .ipa’s icon is in a format browsers can’t decode' };
+    return { available: true, text: 'Use this .ipa’s icon as the custom icon' };
+  }
+
+  if (key === 'fileSharing') {
+    const want = Boolean(t.fileSharingEnabled);
+    if (want === el.optFiles.checked) {
+      return { available: false, text: want ? 'Already enabled' : 'Off in this .ipa — same as current' };
+    }
+    return { available: true, text: want ? 'Turn on (enabled in this .ipa)' : 'Turn off (disabled in this .ipa)' };
+  }
+  return { available: false, text: '' };
+}
+
+function renderTemplateDialog() {
+  const tpl = state.template;
+  const t = tpl.meta;
+  const name = t.appName || t.executableName || 'Untitled app';
+  paintIcon(el.tplIcon, tpl.iconOk ? t.iconDataUrl : null, name);
+  el.tplName.textContent = name;
+  el.tplBundle.textContent = t.bundleId || 'No bundle identifier';
+  el.tplFile.textContent = [
+    tpl.fileName,
+    formatBytes(tpl.fileSize),
+    t.version && `v${t.version}${t.buildNumber ? ` (${t.buildNumber})` : ''}`,
+    t.minimumOsVersion && `iOS ${t.minimumOsVersion}+`,
+  ].filter(Boolean).join(' · ');
+
+  el.tplClone.checked = false;
+  for (const key of TPL_KEYS) {
+    const { available } = describeTemplateRow(key);
+    tplCheck(key).checked = available && TPL_DEFAULT_ON.has(key);
+  }
+  refreshTemplateRows();
+}
+
+function refreshTemplateRows() {
+  if (!state.template) return;
+  let selected = 0;
+  let available = 0;
+  for (const key of TPL_KEYS) {
+    const res = describeTemplateRow(key);
+    const box = tplCheck(key);
+    box.disabled = !res.available;
+    if (!res.available) box.checked = false;
+    tplRow(key).classList.toggle('is-disabled', !res.available);
+    tplValue(key).textContent = res.text;
+    if (res.available) available++;
+    if (box.checked) selected++;
+  }
+  // The ".clone" sub-option only matters when Bundle ID is being copied.
+  const bundleOn = tplCheck('bundleId').checked;
+  const hasBundle = Boolean((state.template.meta.bundleId || '').trim());
+  el.tplClone.disabled = !hasBundle;
+  el.tplSubClone.classList.toggle('is-disabled', !hasBundle);
+  el.tplSubClone.hidden = !hasBundle;
+  el.tplSubClone.style.opacity = bundleOn ? '' : '0.6';
+
+  el.tplApply.disabled = selected === 0;
+  el.tplApply.textContent = selected ? `Apply selected (${selected})` : 'Apply selected';
+  el.tplToggleAll.disabled = available === 0;
+  el.tplToggleAll.textContent = selected === available && available > 0 ? 'Select none' : 'Select all';
+}
+
+function openTemplateDialog() {
+  const d = el.tplDialog;
+  if (typeof d.showModal === 'function') {
+    if (!d.open) d.showModal();
+  } else {
+    d.setAttribute('open', '');
+  }
+  // Focus the first actionable checkbox rather than the close button.
+  const first = TPL_KEYS.map(tplCheck).find((c) => !c.disabled) || el.tplCancel;
+  first.focus({ preventScroll: true });
+}
+
+function closeTemplateDialog() {
+  const d = el.tplDialog;
+  if (typeof d.close === 'function' && d.open) d.close();
+  else d.removeAttribute('open');
+}
+
+async function applyTemplate() {
+  const tpl = state.template;
+  if (!tpl) return;
+  const picked = TPL_KEYS.filter((key) => {
+    const box = tplCheck(key);
+    return box.checked && !box.disabled;
+  });
+  if (!picked.length) return;
+
+  const flashed = [];
+  for (const key of picked) {
+    if (TPL_TEXT_KEYS.includes(key)) {
+      el[key].value = templateTargetValue(key);
+      flashed.push(el[key]);
+    } else if (key === 'fileSharing') {
+      el.optFiles.checked = Boolean(tpl.meta.fileSharingEnabled);
+      flashed.push(el.optFiles);
+    }
+  }
+
+  closeTemplateDialog();
+
+  if (picked.includes('icon')) {
+    try {
+      const t = tpl.meta;
+      const file = dataUrlToFile(t.iconDataUrl, iconFilenameFor(t.appName || t.executableName));
+      await setIcon(file); // also refreshes preview + pending changes
+      flashed.push(el.iconPreviewImg.parentElement);
+    } catch (err) {
+      showError('Couldn’t copy the icon', errorMessage(err));
+    }
+  }
+
+  onFormChange();
+  bumpNewTile();
+  flash(...flashed);
+}
+
+/* -------------------------------------------------------------------------- */
 /* Drag & drop (whole window)                                                 */
 /* -------------------------------------------------------------------------- */
 
@@ -988,6 +1318,7 @@ function init() {
   if (isIOS()) {
     el.ipaInput.removeAttribute('accept');
     el.ipaInput2.removeAttribute('accept');
+    el.templateInput.removeAttribute('accept');
   }
 
   el.ipaInput.addEventListener('change', () => loadIpa(el.ipaInput.files[0]));
@@ -1040,6 +1371,27 @@ function init() {
 
   el.iconInput.addEventListener('change', () => setIcon(el.iconInput.files[0]));
   el.iconRemove.addEventListener('click', () => clearIcon());
+  el.iconEdit.addEventListener('click', editIcon);
+
+  // Template copier
+  el.templateInput.addEventListener('change', () => loadTemplate(el.templateInput.files[0]));
+  el.tplForm.addEventListener('change', refreshTemplateRows);
+  el.tplForm.addEventListener('submit', (e) => {
+    e.preventDefault();
+    applyTemplate();
+  });
+  el.tplClose.addEventListener('click', closeTemplateDialog);
+  el.tplCancel.addEventListener('click', closeTemplateDialog);
+  el.tplToggleAll.addEventListener('click', () => {
+    const boxes = TPL_KEYS.map(tplCheck).filter((c) => !c.disabled);
+    const all = boxes.every((c) => c.checked);
+    for (const c of boxes) c.checked = !all;
+    refreshTemplateRows();
+  });
+  // Click on the dimmed backdrop closes the dialog.
+  el.tplDialog.addEventListener('click', (e) => {
+    if (e.target === el.tplDialog) closeTemplateDialog();
+  });
 
   el.downloadBtn.addEventListener('click', (e) => {
     if (!state.resultUrl) e.preventDefault();

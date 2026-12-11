@@ -15,6 +15,7 @@
   <link rel="icon" href="assets/logo.svg" type="image/svg+xml">
   <link rel="apple-touch-icon" href="assets/apple-touch-icon.png">
   <link rel="stylesheet" href="css/styles.css">
+  <link rel="stylesheet" href="css/icon-editor.css">
   <script type="module" src="js/app.js"></script>
 </head>
 <body>
@@ -135,6 +136,13 @@
           </dl>
 
           <div class="badges" id="meta-badges" role="group" aria-label="Bundle features"></div>
+
+          <label class="btn btn--soft template-btn" id="template-btn" for="template-input" title="Load a second .ipa and copy its name, bundle ID, icon, version or options into this one">
+            <input class="visually-hidden" type="file" id="template-input" accept=".ipa,application/octet-stream,application/x-ios-app,application/zip">
+            <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="8" y="8" width="12" height="12" rx="3"/><path d="M16 8V6a2 2 0 00-2-2H6a2 2 0 00-2 2v8a2 2 0 002 2h2"/></svg>
+            <span class="spinner" hidden></span>
+            <span>Copy from another .ipa…</span>
+          </label>
         </article>
 
         <!-- Home screen preview -->
@@ -267,6 +275,11 @@
                     <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 15V4m0 0L7.5 8.5M12 4l4.5 4.5M4 15v3a2 2 0 002 2h12a2 2 0 002-2v-3"/></svg>
                     <span id="icon-choose-label">Choose image</span>
                   </label>
+                  <button type="button" class="btn btn--soft btn--sm" id="icon-edit" disabled title="Choose an image (or load an .ipa with a readable icon) to edit it">
+                    <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 2v14a2 2 0 002 2h14"/><path d="M2 6h14a2 2 0 012 2v14"/></svg>
+                    <span class="spinner" hidden></span>
+                    <span>Edit / Crop &amp; Draw</span>
+                  </button>
                   <button type="button" class="btn btn--ghost btn--sm" id="icon-remove" hidden>Remove</button>
                 </div>
               </div>
@@ -375,6 +388,105 @@
     </section>
   </main>
 
+  <!-- ============ Template copier dialog ============ -->
+  <dialog class="modal" id="template-dialog" aria-labelledby="tpl-title">
+    <form class="modal__inner" id="template-form" novalidate>
+      <div class="modal__header">
+        <h2 class="card__title" id="tpl-title">Copy from another .ipa</h2>
+        <button type="button" class="icon-btn" id="tpl-close" aria-label="Close">
+          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg>
+        </button>
+      </div>
+
+      <div class="modal__body">
+        <div class="meta-head tpl-head">
+          <div class="app-icon app-icon--lg" id="tpl-icon">
+            <img src="data:image/gif;base64,R0lGODlhAQABAAAAACH5BAEKAAEALAAAAAABAAEAAAICTAEAOw==" alt="" hidden>
+            <span class="app-icon__placeholder" aria-hidden="true"></span>
+          </div>
+          <div class="meta-head__text">
+            <p class="meta-head__name" id="tpl-name">—</p>
+            <p class="meta-head__id mono" id="tpl-bundle">—</p>
+            <p class="meta-head__file" id="tpl-file"></p>
+          </div>
+        </div>
+
+        <p class="field__hint tpl-intro">Choose what to copy into the app you’re patching. Nothing changes until you apply.</p>
+
+        <div class="tpl-list" role="group" aria-label="Settings to copy">
+          <label class="tpl-row" data-copy="appName">
+            <input type="checkbox" class="check" id="tpl-c-appName">
+            <span class="tpl-row__text">
+              <span class="tpl-row__title">App name</span>
+              <span class="tpl-row__value" id="tpl-v-appName"></span>
+            </span>
+          </label>
+
+          <div class="tpl-group">
+            <label class="tpl-row" data-copy="bundleId">
+              <input type="checkbox" class="check" id="tpl-c-bundleId">
+              <span class="tpl-row__text">
+                <span class="tpl-row__title">Bundle ID</span>
+                <span class="tpl-row__value mono" id="tpl-v-bundleId"></span>
+              </span>
+            </label>
+            <label class="tpl-sub" id="tpl-sub-clone">
+              <input type="checkbox" class="check check--sm" id="tpl-c-clone">
+              <span>Append <code>.clone</code> suffix <span class="tpl-sub__hint">(install next to the template app)</span></span>
+            </label>
+          </div>
+
+          <label class="tpl-row" data-copy="icon">
+            <input type="checkbox" class="check" id="tpl-c-icon">
+            <span class="tpl-row__text">
+              <span class="tpl-row__title">App icon</span>
+              <span class="tpl-row__value" id="tpl-v-icon"></span>
+            </span>
+          </label>
+
+          <label class="tpl-row" data-copy="version">
+            <input type="checkbox" class="check" id="tpl-c-version">
+            <span class="tpl-row__text">
+              <span class="tpl-row__title">Version</span>
+              <span class="tpl-row__value mono" id="tpl-v-version"></span>
+            </span>
+          </label>
+
+          <label class="tpl-row" data-copy="buildNumber">
+            <input type="checkbox" class="check" id="tpl-c-buildNumber">
+            <span class="tpl-row__text">
+              <span class="tpl-row__title">Build number</span>
+              <span class="tpl-row__value mono" id="tpl-v-buildNumber"></span>
+            </span>
+          </label>
+
+          <label class="tpl-row" data-copy="minimumOsVersion">
+            <input type="checkbox" class="check" id="tpl-c-minimumOsVersion">
+            <span class="tpl-row__text">
+              <span class="tpl-row__title">Minimum iOS version</span>
+              <span class="tpl-row__value mono" id="tpl-v-minimumOsVersion"></span>
+            </span>
+          </label>
+
+          <label class="tpl-row" data-copy="fileSharing">
+            <input type="checkbox" class="check" id="tpl-c-fileSharing">
+            <span class="tpl-row__text">
+              <span class="tpl-row__title">Files app sharing</span>
+              <span class="tpl-row__value" id="tpl-v-fileSharing"></span>
+            </span>
+          </label>
+        </div>
+      </div>
+
+      <div class="modal__footer">
+        <button type="button" class="btn btn--ghost btn--sm" id="tpl-toggle-all">Select all</button>
+        <span class="modal__spacer"></span>
+        <button type="button" class="btn btn--ghost" id="tpl-cancel">Cancel</button>
+        <button type="submit" class="btn btn--primary" id="tpl-apply">Apply selected</button>
+      </div>
+    </form>
+  </dialog>
+
   <footer class="site-footer">
     <div class="container">
       <p>iOS Cloak runs entirely in your browser — no uploads, no tracking. Input <code>.ipa</code> files must be decrypted. Only modify apps you have the right to use.</p>
@@ -396,7 +508,7 @@
         var text = document.getElementById('error-text');
         if (!banner) return;
         title.textContent = 'The IPA engine failed to load';
-        text.textContent = 'Your browser could not load the app scripts (js/app.js, js/ipa-patcher.js or the fflate library from cdn.jsdelivr.net). Check your connection, disable content blockers for this page, use an up-to-date browser, then reload.';
+        text.textContent = 'Your browser could not load the app scripts (js/app.js, js/ipa-patcher.js, js/icon-editor.js or the fflate library from cdn.jsdelivr.net). Check your connection, disable content blockers for this page, use an up-to-date browser, then reload.';
         banner.hidden = false;
         var dz = document.getElementById('dropzone');
         if (dz) dz.classList.add('is-disabled');
