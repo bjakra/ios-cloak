@@ -7,6 +7,17 @@
 import { inspectIpa, patchIpa } from './ipa-patcher.js';
 import { openIconEditor } from './icon-editor.js';
 import { searchAppStore, fetchAppStoreIcon } from './appstore.js';
+import {
+  createPreset,
+  serializePreset,
+  parsePreset,
+  presetIconToFile,
+  listSavedPresets,
+  saveLocalPreset,
+  deleteLocalPreset,
+  resolvePresetForMeta,
+  presetFilename,
+} from './preset.js';
 
 /* -------------------------------------------------------------------------- */
 /* DOM                                                                        */
@@ -96,6 +107,36 @@ const el = {
   searchStatusText: $('#search-status-text'),
   searchSpinner: $('#search-spinner'),
   searchResults: $('#search-results'),
+
+  presetSelect: $('#preset-select'),
+  presetAuto: $('#preset-auto'),
+  presetSave: $('#preset-save'),
+  presetImport: $('#preset-import'),
+  presetImportBtn: $('#preset-import-btn'),
+  presetExport: $('#preset-export'),
+  presetDelete: $('#preset-delete'),
+  presetStatus: $('#preset-status'),
+  presetDialog: $('#preset-dialog'),
+  presetDialogTitle: $('#preset-dialog-title'),
+  presetDialogClose: $('#preset-dialog-close'),
+  presetForm: $('#preset-form'),
+  presetEdit: $('#preset-edit'),
+  presetName: $('#preset-name'),
+  presetBundleSuffix: $('#preset-bundle-suffix'),
+  presetBundleExact: $('#preset-bundle-exact'),
+  presetBundleNone: $('#preset-bundle-none'),
+  presetSuffix: $('#preset-suffix'),
+  presetSuffixHint: $('#preset-suffix-hint'),
+  presetExactValue: $('#preset-exact-value'),
+  presetIncludeIcon: $('#preset-include-icon'),
+  presetIconRow: $('#preset-icon-row'),
+  presetIconHint: $('#preset-icon-hint'),
+  presetSummary: $('#preset-summary'),
+  presetSaved: $('#preset-saved'),
+  presetSavedTitle: $('#preset-saved-title'),
+  presetCancel: $('#preset-cancel'),
+  presetDownload: $('#preset-download'),
+  presetSubmit: $('#preset-submit'),
   tplSubClone: $('#tpl-sub-clone'),
 
   optStripExt: $('#opt-strip-ext'),
@@ -153,6 +194,7 @@ const state = {
   editingIcon: false,
   applyingTemplate: false,
   search: { query: '', country: 'US', results: [], reqId: 0, loading: false },
+  presets: { saved: [], unsaved: [], activeId: null, autoApply: false, saving: false, lastSaved: null },
   resultUrl: null,     // object URL of the patched blob
   resultShareFile: null,
   builtSignature: null,
@@ -396,6 +438,8 @@ async function loadIpa(file) {
     renderMeta();
     fillForm();
     showWorkspace();
+    closePresetDialog();
+    await onIpaLoadedPresets();
   } catch (err) {
     if (!(err instanceof UserError)) console.error(err);
     showError(err.title || 'Couldn’t read this .ipa', errorMessage(err));
@@ -944,6 +988,7 @@ function setBusy(on) {
   el.templateBtn.classList.toggle('is-disabled', on);
   el.templateInput.disabled = on;
   el.appstoreBtn.disabled = on;
+  updatePresetControls();
   el.patchBtn.disabled = on;
   updateIconActions();
   el.patchBtnLabel.textContent = on ? 'Building…' : 'Build patched .ipa';
@@ -1560,6 +1605,525 @@ function pickSearchResult(index) {
 }
 
 /* -------------------------------------------------------------------------- */
+/* Presets (./preset.js)                                                      */
+/* -------------------------------------------------------------------------- */
+
+/** UI-only settings (which preset is active, auto-apply) — the presets themselves live in preset.js storage. */
+const PRESET_UI_KEY = 'ios-cloak.ui.presets.v1';
+const MAX_PRESET_FILE_BYTES = 12 * 1024 * 1024;
+const PRESET_SUFFIX_RE = /^\.?[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)*$/;
+const DEFAULT_PRESET_STATUS = el.presetStatus.innerHTML;
+
+/** Preset option key → toggle element. */
+const PRESET_OPTION_INPUTS = {
+  stripExtensions: el.optStripExt,
+  enableFileSharing: el.optFiles,
+  removeSupportedDevices: el.optDevices,
+  stripCodeSignature: el.optCodesig,
+};
+
+function loadPresetUiPrefs() {
+  try {
+    const raw = localStorage.getItem(PRESET_UI_KEY);
+    const prefs = raw ? JSON.parse(raw) : null;
+    if (prefs && typeof prefs === 'object') {
+      state.presets.activeId = typeof prefs.activeId === 'string' ? prefs.activeId : null;
+      state.presets.autoApply = prefs.autoApply === true;
+    }
+  } catch { /* storage unavailable or corrupted: use defaults */ }
+}
+
+function savePresetUiPrefs() {
+  try {
+    localStorage.setItem(PRESET_UI_KEY, JSON.stringify({
+      activeId: state.presets.autoApply ? state.presets.activeId : null,
+      autoApply: state.presets.autoApply,
+    }));
+  } catch { /* ignore: prefs are a convenience */ }
+}
+
+function setPresetStatus(text, tone = '') {
+  if (text) el.presetStatus.textContent = text;
+  else el.presetStatus.innerHTML = DEFAULT_PRESET_STATUS;
+  el.presetStatus.className = tone ? `presets-status is-${tone}` : 'presets-status';
+}
+
+/** Saved presets plus any imported ones that couldn't be stored (kept for this session). */
+function allPresets() {
+  const saved = state.presets.saved;
+  const savedIds = new Set(saved.map((p) => p.id));
+  return [...saved, ...state.presets.unsaved.filter((p) => !savedIds.has(p.id))];
+}
+
+function findPreset(id) {
+  return id ? allPresets().find((p) => p.id === id) || null : null;
+}
+
+function isStoredPreset(id) {
+  return state.presets.saved.some((p) => p.id === id);
+}
+
+function refreshPresetList() {
+  state.presets.saved = listSavedPresets();
+  const presets = allPresets();
+  if (state.presets.activeId && !findPreset(state.presets.activeId)) state.presets.activeId = null;
+
+  const makeOption = (label, value) => {
+    const o = document.createElement('option');
+    o.value = value;
+    o.textContent = label;
+    return o;
+  };
+  const seen = new Map();
+  const options = [makeOption(presets.length ? 'No preset' : 'No saved presets yet', '')];
+  for (const p of presets) {
+    const n = (seen.get(p.presetName) || 0) + 1;
+    seen.set(p.presetName, n);
+    let label = n > 1 ? `${p.presetName} (${n})` : p.presetName;
+    if (!isStoredPreset(p.id)) label += ' — not saved';
+    options.push(makeOption(label, p.id));
+  }
+  el.presetSelect.replaceChildren(...options);
+  el.presetSelect.value = state.presets.activeId || '';
+  updatePresetControls();
+}
+
+function updatePresetControls() {
+  const id = el.presetSelect.value;
+  const busy = state.busy;
+  el.presetSelect.disabled = busy || el.presetSelect.options.length <= 1;
+  el.presetExport.disabled = busy || !id;
+  el.presetDelete.disabled = busy || !id;
+  el.presetSave.disabled = busy || !state.meta;
+  el.presetImportBtn.classList.toggle('is-disabled', busy);
+  el.presetImport.disabled = busy;
+  el.presetAuto.checked = state.presets.autoApply;
+}
+
+/** Human-readable list of what a resolved preset changes. */
+function describeResolvedPreset(resolved, preset) {
+  const { fields, options } = resolved;
+  const parts = [];
+  if (fields.appName !== null) parts.push(`Name → ${fields.appName}`);
+  if (fields.bundleId !== null) parts.push(`ID → ${fields.bundleId}`);
+  if (fields.version !== null) parts.push(`Version ${fields.version}`);
+  if (fields.buildNumber !== null) parts.push(`Build ${fields.buildNumber}`);
+  if (fields.minimumOsVersion !== null) parts.push(`iOS ${fields.minimumOsVersion}+`);
+  if (preset && preset.iconPngBase64) parts.push('Icon');
+  const opt = (v, on, off) => { if (v !== null) parts.push(v ? on : off); };
+  opt(options.stripExtensions, 'Strip extensions', 'Keep extensions');
+  opt(options.enableFileSharing, 'Files sharing on', 'Files sharing off');
+  opt(options.removeSupportedDevices, 'Any device', 'Keep device list');
+  opt(options.stripCodeSignature, 'Strip signatures', 'Keep signatures');
+  return parts;
+}
+
+/**
+ * Apply a preset to the loaded app: non-null fields, option toggles and the
+ * embedded icon. Returns true on success.
+ */
+async function applyPreset(preset, { auto = false } = {}) {
+  if (!preset || !state.meta) return false;
+  let resolved;
+  try {
+    resolved = resolvePresetForMeta(preset, state.meta);
+  } catch (err) {
+    showError(`Couldn’t apply “${preset.presetName}”`, errorMessage(err));
+    setPresetStatus(`“${preset.presetName}” doesn’t fit this app — see the error above.`, 'warn');
+    return false;
+  }
+
+  const flashed = [];
+  for (const key of TEXT_FIELDS) {
+    const v = resolved.fields[key];
+    if (v !== null && v !== undefined) {
+      el[key].value = v;
+      flashed.push(el[key]);
+    }
+  }
+  for (const [key, input] of Object.entries(PRESET_OPTION_INPUTS)) {
+    const v = resolved.options[key];
+    if (typeof v === 'boolean' && input.checked !== v) {
+      input.checked = v;
+      flashed.push(input);
+    }
+  }
+
+  let iconProblem = null;
+  if (preset.iconPngBase64) {
+    try {
+      const png = presetIconToFile(preset);
+      if (png) {
+        const file = new File([png], iconFilenameFor(preset.presetName), { type: 'image/png', lastModified: Date.now() });
+        await setIcon(file);
+        flashed.push(el.iconPreviewImg.parentElement);
+      }
+    } catch (err) {
+      iconProblem = err;
+    }
+  }
+
+  onFormChange();
+  bumpNewTile();
+  flash(...flashed);
+
+  const parts = describeResolvedPreset(resolved, preset);
+  const appName = state.meta.appName || state.meta.executableName || 'this app';
+  setPresetStatus(
+    `${auto ? 'Auto-applied' : 'Applied'} “${preset.presetName}” to ${appName}${parts.length ? `: ${parts.join(' · ')}` : ' (it doesn’t change anything)'}.`,
+    'ok',
+  );
+  if (iconProblem) showError('Couldn’t apply the preset icon', `${errorMessage(iconProblem)} The other preset settings were applied.`);
+  return true;
+}
+
+async function onPresetSelected() {
+  hideError();
+  const id = el.presetSelect.value;
+  state.presets.activeId = id || null;
+  savePresetUiPrefs();
+  updatePresetControls();
+  if (!id) {
+    setPresetStatus('No preset active. Your current edits are kept.');
+    return;
+  }
+  await applyPreset(findPreset(id));
+}
+
+/** Called right after a new .ipa has been inspected and the form reset. */
+async function onIpaLoadedPresets() {
+  refreshPresetList();
+  const preset = findPreset(state.presets.activeId);
+  if (state.presets.autoApply && preset) {
+    await applyPreset(preset, { auto: true });
+    return;
+  }
+  // Without auto-apply a fresh .ipa starts clean, so don't show a stale selection.
+  state.presets.activeId = null;
+  el.presetSelect.value = '';
+  updatePresetControls();
+  setPresetStatus('');
+}
+
+function downloadPreset(preset) {
+  const text = serializePreset(preset);
+  const blob = new Blob([text], { type: 'application/json' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = presetFilename(preset);
+  a.rel = 'noopener';
+  a.style.display = 'none';
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 60_000);
+}
+
+function exportSelectedPreset() {
+  const preset = findPreset(el.presetSelect.value);
+  if (!preset) return;
+  try {
+    downloadPreset(preset);
+    setPresetStatus(`Exported “${preset.presetName}” as ${presetFilename(preset)}.`, 'ok');
+  } catch (err) {
+    showError('Couldn’t export the preset', errorMessage(err));
+  }
+}
+
+function deleteSelectedPreset() {
+  const preset = findPreset(el.presetSelect.value);
+  if (!preset) return;
+  if (!window.confirm(`Delete the preset “${preset.presetName}” from this browser?\n\nYour current edits are not changed.`)) return;
+  try {
+    deleteLocalPreset(preset.id);
+  } catch (err) {
+    showError('Couldn’t delete the preset', errorMessage(err));
+    return;
+  }
+  state.presets.unsaved = state.presets.unsaved.filter((p) => p.id !== preset.id);
+  if (state.presets.activeId === preset.id) state.presets.activeId = null;
+  savePresetUiPrefs();
+  refreshPresetList();
+  setPresetStatus(`Deleted “${preset.presetName}”.`);
+}
+
+/** Store a preset locally; on failure keep it for this session and report why. */
+function storePreset(preset) {
+  try {
+    saveLocalPreset(preset);
+    state.presets.unsaved = state.presets.unsaved.filter((p) => p.id !== preset.id);
+    return null;
+  } catch (err) {
+    state.presets.unsaved = [preset, ...state.presets.unsaved.filter((p) => p.id !== preset.id)];
+    return err;
+  }
+}
+
+async function importPresetFile(file) {
+  if (!file) return;
+  hideError();
+  let preset;
+  try {
+    if (file.size > MAX_PRESET_FILE_BYTES) {
+      throw new UserError('Preset too large', `“${file.name}” is ${formatBytes(file.size)}; presets are at most a few MB.`);
+    }
+    preset = parsePreset(await file.text());
+  } catch (err) {
+    showError('Couldn’t import the preset', errorMessage(err));
+    return;
+  } finally {
+    el.presetImport.value = '';
+  }
+  const storeError = storePreset(preset);
+  state.presets.activeId = preset.id;
+  savePresetUiPrefs();
+  refreshPresetList();
+  const applied = state.meta ? await applyPreset(preset) : false;
+  if (!applied && !el.errorBanner.hidden) return;
+  if (storeError) {
+    showError('Preset imported for this session only', `${errorMessage(storeError)}`);
+  } else if (!applied) {
+    setPresetStatus(`Imported “${preset.presetName}”.`, 'ok');
+  }
+}
+
+/* ---- Save preset dialog ---- */
+
+function presetBundleMode() {
+  const checked = el.presetForm.querySelector('input[name="presetBundleMode"]:checked');
+  return checked ? checked.value : 'none';
+}
+
+function setPresetBundleMode(mode) {
+  ({ suffix: el.presetBundleSuffix, exact: el.presetBundleExact, none: el.presetBundleNone })[mode].checked = true;
+}
+
+function normalizedSuffix() {
+  const raw = el.presetSuffix.value.trim();
+  if (!raw) return '';
+  return raw.startsWith('.') ? raw : `.${raw}`;
+}
+
+/** Build the createPreset() input from the current form + dialog choices. */
+function collectPresetInput() {
+  const fields = {
+    appName: null, bundleId: null, bundleIdSuffix: null, version: null, buildNumber: null, minimumOsVersion: null,
+  };
+  for (const key of ['appName', 'version', 'buildNumber', 'minimumOsVersion']) {
+    if (isChanged(key)) fields[key] = valueOf(key);
+  }
+  const mode = presetBundleMode();
+  if (mode === 'exact' && valueOf('bundleId')) fields.bundleId = valueOf('bundleId');
+  if (mode === 'suffix' && normalizedSuffix()) fields.bundleIdSuffix = normalizedSuffix();
+
+  const options = {};
+  for (const [key, input] of Object.entries(PRESET_OPTION_INPUTS)) options[key] = input.checked;
+
+  return {
+    presetName: el.presetName.value,
+    fields,
+    options,
+    iconFile: el.presetIncludeIcon.checked && state.iconFile ? state.iconFile : null,
+  };
+}
+
+/** Validate the dialog; returns an error message or ''. */
+function validatePresetDialog() {
+  const mode = presetBundleMode();
+  const suffixField = el.presetSuffix;
+  let suffixError = '';
+  if (mode === 'suffix') {
+    const sfx = normalizedSuffix();
+    if (!sfx) suffixError = 'Enter a suffix such as .clone';
+    else if (!PRESET_SUFFIX_RE.test(sfx)) suffixError = 'Use letters, digits, hyphens and dots only.';
+  }
+  suffixField.setAttribute('aria-invalid', String(Boolean(suffixError)));
+  el.presetSuffixHint.classList.toggle('is-error', Boolean(suffixError));
+  if (suffixError) {
+    el.presetSuffixHint.textContent = suffixError;
+  } else {
+    const base = originalOf('bundleId') || 'com.example.app';
+    el.presetSuffixHint.textContent = `Works for any app — e.g. ${base} → ${base}${normalizedSuffix() || '.clone'}`;
+  }
+  return suffixError;
+}
+
+function renderPresetSummary() {
+  const input = collectPresetInput();
+  const chips = [];
+  const { fields, options } = input;
+  if (fields.appName) chips.push(`Name → ${fields.appName}`);
+  if (fields.bundleId) chips.push(`ID → ${fields.bundleId}`);
+  if (fields.bundleIdSuffix) chips.push(`ID + ${fields.bundleIdSuffix}`);
+  if (fields.version) chips.push(`Version ${fields.version}`);
+  if (fields.buildNumber) chips.push(`Build ${fields.buildNumber}`);
+  if (fields.minimumOsVersion) chips.push(`iOS ${fields.minimumOsVersion}+`);
+  if (input.iconFile) chips.push('Icon');
+  const onOff = [
+    [options.stripExtensions, 'Strip extensions'],
+    [options.enableFileSharing, 'Files sharing'],
+    [options.removeSupportedDevices, 'Any device'],
+    [options.stripCodeSignature, 'Strip signatures'],
+  ];
+  const nodes = chips.map((text) => Object.assign(document.createElement('span'), { className: 'chip', textContent: text, title: text }));
+  for (const [on, label] of onOff) {
+    const text = `${label}: ${on ? 'on' : 'off'}`;
+    nodes.push(Object.assign(document.createElement('span'), { className: 'chip chip--muted', textContent: text, title: text }));
+  }
+  el.presetSummary.replaceChildren(...nodes);
+
+  const err = validatePresetDialog();
+  el.presetSubmit.disabled = Boolean(err) || state.presets.saving;
+}
+
+function openPresetDialog() {
+  if (!state.meta || state.busy) return;
+  hideError();
+  state.presets.lastSaved = null;
+  el.presetEdit.hidden = false;
+  el.presetSaved.hidden = true;
+  el.presetDownload.hidden = true;
+  el.presetCancel.hidden = false;
+  el.presetSubmit.textContent = 'Save preset';
+  el.presetDialogTitle.textContent = 'Save preset';
+
+  const active = findPreset(state.presets.activeId);
+  el.presetName.value = active
+    ? active.presetName
+    : `${valueOf('appName') || state.meta.appName || 'My'} preset`.trim();
+
+  // Default bundle mode mirrors what the user did to the bundle ID.
+  const orig = originalOf('bundleId');
+  const cur = valueOf('bundleId');
+  el.presetBundleExact.disabled = !cur;
+  el.presetExactValue.textContent = cur || 'No bundle ID entered';
+  if (isChanged('bundleId') && orig && cur.startsWith(`${orig}.`)) {
+    el.presetSuffix.value = cur.slice(orig.length);
+    setPresetBundleMode('suffix');
+  } else if (isChanged('bundleId')) {
+    el.presetSuffix.value = '.clone';
+    setPresetBundleMode('exact');
+  } else {
+    el.presetSuffix.value = '.clone';
+    setPresetBundleMode('none');
+  }
+
+  const icon = state.iconFile;
+  el.presetIncludeIcon.disabled = !icon;
+  el.presetIncludeIcon.checked = Boolean(icon);
+  el.presetIconRow.classList.toggle('is-disabled', !icon);
+  el.presetIconHint.textContent = icon
+    ? `${icon.name || 'Custom icon'} · ${formatBytes(icon.size)} — stored as PNG inside the preset.`
+    : 'No custom icon selected — choose one in the App icon section to include it.';
+
+  renderPresetSummary();
+  openDialog(el.presetDialog);
+  el.presetName.focus({ preventScroll: true });
+  el.presetName.select();
+}
+
+function closePresetDialog() {
+  closeDialog(el.presetDialog);
+}
+
+async function submitPresetDialog() {
+  // After saving, the primary button becomes "Done".
+  if (state.presets.lastSaved) {
+    closePresetDialog();
+    return;
+  }
+  if (state.presets.saving || validatePresetDialog()) return;
+
+  state.presets.saving = true;
+  el.presetSubmit.disabled = true;
+  el.presetSubmit.textContent = 'Saving…';
+  let preset;
+  try {
+    preset = await createPreset(collectPresetInput());
+    // Saving under an existing name replaces that preset instead of duplicating it.
+    const key = preset.presetName.toLocaleLowerCase();
+    const existing = allPresets().find((p) => p.presetName.toLocaleLowerCase() === key);
+    if (existing) preset.id = existing.id;
+  } catch (err) {
+    state.presets.saving = false;
+    el.presetSubmit.textContent = 'Save preset';
+    renderPresetSummary();
+    showError('Couldn’t create the preset', errorMessage(err));
+    return;
+  }
+
+  const storeError = storePreset(preset);
+  state.presets.saving = false;
+  state.presets.lastSaved = preset;
+  state.presets.activeId = preset.id;
+  savePresetUiPrefs();
+  refreshPresetList();
+
+  el.presetEdit.hidden = true;
+  el.presetSaved.hidden = false;
+  el.presetDownload.hidden = false;
+  el.presetCancel.hidden = true;
+  el.presetSubmit.disabled = false;
+  el.presetSubmit.textContent = 'Done';
+  el.presetDialogTitle.textContent = storeError ? 'Preset ready' : 'Preset saved';
+  el.presetSavedTitle.textContent = storeError
+    ? `“${preset.presetName}” couldn’t be stored in this browser — download it to keep it.`
+    : `Saved “${preset.presetName}”`;
+  setPresetStatus(storeError
+    ? `“${preset.presetName}” is available until you close this tab. ${errorMessage(storeError)}`
+    : `Saved “${preset.presetName}” — pick it from the list to apply it to any .ipa.`, storeError ? 'warn' : 'ok');
+  el.presetDownload.focus({ preventScroll: true });
+}
+
+function initPresets() {
+  loadPresetUiPrefs();
+  refreshPresetList();
+
+  el.presetSelect.addEventListener('change', onPresetSelected);
+  el.presetAuto.addEventListener('change', () => {
+    state.presets.autoApply = el.presetAuto.checked;
+    savePresetUiPrefs();
+    const preset = findPreset(state.presets.activeId);
+    if (state.presets.autoApply) {
+      setPresetStatus(preset
+        ? `“${preset.presetName}” will be applied automatically to the next .ipa you load.`
+        : 'Pick a preset — it will then be applied automatically to every .ipa you load.', preset ? 'ok' : '');
+    } else {
+      setPresetStatus('Auto-apply is off.');
+    }
+  });
+  el.presetSave.addEventListener('click', openPresetDialog);
+  el.presetImport.addEventListener('change', () => importPresetFile(el.presetImport.files[0]));
+  el.presetExport.addEventListener('click', exportSelectedPreset);
+  el.presetDelete.addEventListener('click', deleteSelectedPreset);
+
+  el.presetForm.addEventListener('submit', (e) => {
+    e.preventDefault();
+    submitPresetDialog();
+  });
+  el.presetForm.addEventListener('input', () => { if (!state.presets.lastSaved) renderPresetSummary(); });
+  el.presetForm.addEventListener('change', () => { if (!state.presets.lastSaved) renderPresetSummary(); });
+  el.presetSuffix.addEventListener('focus', () => {
+    setPresetBundleMode('suffix');
+    renderPresetSummary();
+  });
+  el.presetDownload.addEventListener('click', () => {
+    if (!state.presets.lastSaved) return;
+    try {
+      downloadPreset(state.presets.lastSaved);
+    } catch (err) {
+      showError('Couldn’t download the preset', errorMessage(err));
+    }
+  });
+  el.presetCancel.addEventListener('click', closePresetDialog);
+  el.presetDialogClose.addEventListener('click', closePresetDialog);
+  el.presetDialog.addEventListener('click', (e) => {
+    if (e.target === el.presetDialog) closePresetDialog();
+  });
+}
+
+/* -------------------------------------------------------------------------- */
 /* Drag & drop (whole window)                                                 */
 /* -------------------------------------------------------------------------- */
 
@@ -1731,6 +2295,7 @@ function init() {
   el.shareBtn.addEventListener('click', shareResult);
 
   initDragAndDrop();
+  initPresets();
 
   window.addEventListener('unhandledrejection', (e) => {
     console.error(e.reason);

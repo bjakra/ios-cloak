@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import partial
 from io import BytesIO
 from pathlib import Path
@@ -13,13 +13,13 @@ from threading import Event
 from typing import Callable
 
 from PIL import Image, ImageChops, ImageDraw, ImageOps
-from PySide6.QtCore import QObject, QPointF, QRectF, QRunnable, QSize, Qt, QThreadPool, Signal, Slot
+from PySide6.QtCore import QObject, QPointF, QRectF, QRunnable, QSignalBlocker, QSize, Qt, QThreadPool, Signal, Slot
 from PySide6.QtGui import (
     QCloseEvent, QColor, QIcon, QImage, QKeySequence, QMouseEvent, QPainter,
     QPainterPath, QPalette, QPen, QPixmap, QShortcut,
 )
 from PySide6.QtWidgets import (
-    QApplication, QCheckBox, QColorDialog, QComboBox, QDialog, QFileDialog, QFormLayout,
+    QApplication, QCheckBox, QColorDialog, QComboBox, QDialog, QDialogButtonBox, QFileDialog, QFormLayout,
     QGroupBox, QHBoxLayout, QLabel, QLineEdit, QListWidget, QListWidgetItem, QMainWindow,
     QMessageBox, QPlainTextEdit, QProgressBar, QPushButton, QScrollArea, QSlider,
     QStyle, QVBoxLayout, QWidget,
@@ -27,9 +27,15 @@ from PySide6.QtWidgets import (
 
 from ios_cloak.appstore import AppStoreApp, search_app_store, download_artwork
 from ios_cloak.core import IpaMetadata, PatchOptions, PatchResult, inspect_ipa, patch_ipa
+from ios_cloak.preset import (
+    Preset, PresetError, delete_named_preset, icon_file_to_png, list_saved_presets,
+    load_preset, new_preset, resolve_bundle_id, save_named_preset, save_preset,
+)
 
 
 IPA_FILTER = "iOS app archives (*.ipa *.IPA);;All files (*)"
+PRESET_IMPORT_FILTER = "Cloak presets (*.cloakpreset *.json);;All files (*)"
+PRESET_EXPORT_FILTER = "Cloak presets (*.cloakpreset)"
 COUNTRIES = ("US", "DE", "GB", "FR", "JP", "CA", "AU")
 ICON_FORMATS = ("PNG", "JPEG", "WEBP")
 ICON_SIZE = 1024
@@ -294,6 +300,59 @@ class CopySettingsDialog(QDialog):
 
     def selection(self) -> set[str]:
         return {key for key, choice in self.fields.items() if choice.isChecked()}
+
+
+class SavePresetDialog(QDialog):
+    def __init__(
+        self, parent: QWidget, bundle_id: str | None, source_id: str, replacement_icon: Path | None,
+    ) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("Save Preset")
+        self.setMinimumWidth(410)
+        layout = QFormLayout(self)
+        self.name = QLineEdit()
+        layout.addRow("Preset name", self.name)
+        self.bundle_mode = QComboBox()
+        self.bundle_mode.addItem("Exact Bundle ID", False)
+        self.bundle_mode.addItem("Relative suffix", True)
+        layout.addRow("Bundle ID", self.bundle_mode)
+        self.exact_id = _text(bundle_id or "Keep the app’s Bundle ID", wrap=True)
+        layout.addRow("", self.exact_id)
+        self.suffix = QLineEdit()
+        self.suffix.setAccessibleName("Bundle ID suffix")
+        self.suffix.setPlaceholderText(".clone")
+        relative = ".clone"
+        if bundle_id and source_id and bundle_id.startswith(source_id + "."):
+            relative = bundle_id[len(source_id):]
+        self.suffix.setText(relative)
+        layout.addRow("", self.suffix)
+        self.suffix_hint = _text("Use dot-separated letters, digits, or hyphens.", wrap=True)
+        layout.addRow("", self.suffix_hint)
+        self.include_icon = QCheckBox("Include current replacement icon")
+        self.include_icon.setEnabled(replacement_icon is not None)
+        self.include_icon.setChecked(replacement_icon is not None)
+        layout.addRow(self.include_icon)
+
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel)
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addRow(buttons)
+        self._save = buttons.button(QDialogButtonBox.StandardButton.Save)
+        self.name.textChanged.connect(self._sync_controls)
+        self.suffix.textChanged.connect(self._sync_controls)
+        self.bundle_mode.currentIndexChanged.connect(self._sync_controls)
+        self._sync_controls()
+
+    def _sync_controls(self) -> None:
+        relative = bool(self.bundle_mode.currentData())
+        valid_suffix = bool(re.fullmatch(r"\.?[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*", self.suffix.text().strip()))
+        self.exact_id.setVisible(not relative)
+        self.suffix.setVisible(relative)
+        self.suffix_hint.setVisible(relative and not valid_suffix)
+        self._save.setEnabled(bool(self.name.text().strip() and (not relative or valid_suffix)))
+
+    def bundle_suffix(self) -> str | None:
+        return self.suffix.text().strip() if self.bundle_mode.currentData() else None
 
 
 class AppStoreDialog(QDialog):
@@ -790,6 +849,7 @@ class IpaEditor(QMainWindow):
         heading.addWidget(theme_label)
         heading.addWidget(theme)
         layout.addLayout(heading)
+        self._build_presets(layout)
 
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
@@ -810,7 +870,29 @@ class IpaEditor(QMainWindow):
         scroll.setWidget(columns)
         layout.addWidget(scroll, 1)
         self._build_footer(layout)
-        self._refresh_controls()
+        self._refresh_presets()
+
+    def _build_presets(self, parent: QVBoxLayout) -> None:
+        group = QGroupBox("Presets")
+        row = QHBoxLayout(group)
+        self.preset_combo = QComboBox()
+        self.preset_combo.setAccessibleName("Saved preset")
+        self.preset_combo.setMinimumContentsLength(12)
+        self.preset_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.preset_combo.addItem("No preset")
+        self.preset_combo.currentIndexChanged.connect(self._select_preset)
+        row.addWidget(self.preset_combo, 1)
+        self.auto_apply_preset = QCheckBox("Auto-apply to new IPAs")
+        row.addWidget(self.auto_apply_preset)
+        self.save_preset_button = _button("Save Preset…", self._save_preset)
+        self.import_preset_button = _button("Import…", self._import_preset)
+        self.export_preset_button = _button("Export…", self._export_preset)
+        self.delete_preset_button = _button("Delete", self._delete_preset)
+        for button in (
+            self.save_preset_button, self.import_preset_button, self.export_preset_button, self.delete_preset_button,
+        ):
+            row.addWidget(button)
+        parent.addWidget(group)
 
     def _build_source(self, parent: QVBoxLayout) -> None:
         group = QGroupBox("Input IPA")
@@ -925,6 +1007,11 @@ class IpaEditor(QMainWindow):
     def _refresh_controls(self) -> None:
         ready = self._ipa_path is not None and not self._busy
         self.choose_ipa.setEnabled(not self._busy)
+        self.preset_combo.setEnabled(not self._busy and self.preset_combo.count() > 1)
+        for widget in (self.auto_apply_preset, self.save_preset_button, self.import_preset_button):
+            widget.setEnabled(not self._busy)
+        for widget in (self.export_preset_button, self.delete_preset_button):
+            widget.setEnabled(not self._busy and self.preset_combo.currentIndex() > 0)
         for widget in (
             self.choose_template, self.search_store, self.clone, self.choose_icon, self.patch,
             *self.fields.values(), *self.options.values(),
@@ -935,6 +1022,160 @@ class IpaEditor(QMainWindow):
         )
         self.edit_icon.setEnabled(ready and has_icon)
         self.clear_icon.setEnabled(ready and self._icon_path is not None)
+
+    def _select_preset(self) -> None:
+        self._refresh_controls()
+        preset = self.preset_combo.currentData()
+        if preset is not None:
+            self._apply_preset(preset)
+
+    def _refresh_presets(self, selected_id: str | None = None) -> None:
+        try:
+            presets = list_saved_presets()
+        except (PresetError, OSError) as exc:
+            self.status.setText("Could not read saved presets.")
+            self.log.appendPlainText(f"Could not read saved presets — {exc}")
+        else:
+            with QSignalBlocker(self.preset_combo):
+                self.preset_combo.clear()
+                self.preset_combo.addItem("No preset")
+                for preset in presets:
+                    self.preset_combo.addItem(preset.preset_name, preset)
+                    if preset.id == selected_id:
+                        self.preset_combo.setCurrentIndex(self.preset_combo.count() - 1)
+        self._refresh_controls()
+
+    def _saved_presets(self) -> list[Preset]:
+        return [self.preset_combo.itemData(index) for index in range(1, self.preset_combo.count())]
+
+    def _apply_preset(self, preset: Preset) -> None:
+        source_id = self._metadata.bundle_id if self._metadata is not None else None
+        needs_source_id = preset.bundle_id is None and preset.bundle_id_suffix is not None and not source_id
+        bundle_id = None if needs_source_id else resolve_bundle_id(preset, source_id)
+        for key, entry in self.fields.items():
+            value = bundle_id if key == "bundle_id" else getattr(preset, key)
+            if value is not None:
+                entry.setText(value)
+        for key, checkbox in self.options.items():
+            value = getattr(preset, key)
+            if value is not None:
+                checkbox.setChecked(value)
+        if preset.icon_bytes is not None:
+            try:
+                preview = _preview(_read_icon(BytesIO(preset.icon_bytes), 512))
+                self._use_generated_icon(preset.icon_bytes, preview, f"Icon from {preset.preset_name}")
+            except (OSError, ValueError, Image.DecompressionBombError) as exc:
+                self._error("Could not apply the preset icon", str(exc))
+                return
+
+        message = f"Applied preset “{preset.preset_name}”."
+        if needs_source_id:
+            message += " A source Bundle ID is needed to apply its suffix."
+        self.status.setText(message)
+        self.log.appendPlainText(message)
+
+    def _save_preset(self) -> None:
+        fields = {key: entry.text().strip() or None for key, entry in self.fields.items()}
+        source_id = self._metadata.bundle_id if self._metadata is not None else ""
+        dialog = SavePresetDialog(self, fields["bundle_id"], source_id, self._icon_path)
+        accepted = dialog.exec() == QDialog.DialogCode.Accepted
+        name = dialog.name.text().strip()
+        suffix = dialog.bundle_suffix()
+        icon_path = self._icon_path if dialog.include_icon.isChecked() else None
+        dialog.deleteLater()
+        if not accepted:
+            return
+        if suffix:
+            fields["bundle_id"] = None
+            suffix = suffix if suffix.startswith(".") else f".{suffix}"
+        options = {key: checkbox.isChecked() for key, checkbox in self.options.items()}
+        existing = next(
+            (preset for preset in self._saved_presets() if preset.preset_name.casefold() == name.casefold()), None,
+        )
+        if existing is not None and not self._confirm_preset_action(
+            "Replace Preset?", f"Replace the saved preset “{existing.preset_name}”?",
+        ):
+            return
+
+        def persist(_report: Progress) -> Preset:
+            icon_bytes = icon_file_to_png(icon_path) if icon_path is not None else None
+            settings = dict(**fields, **options, bundle_id_suffix=suffix, icon_bytes=icon_bytes)
+            if existing is None:
+                preset = new_preset(name, **settings)
+            else:
+                preset = replace(existing, preset_name=name, **settings)
+            save_named_preset(preset)
+            return preset
+
+        self._run_job(persist, partial(self._activate_stored_preset, "Saved"), "Could not save preset")
+
+    def _import_preset(self) -> None:
+        filename, _ = QFileDialog.getOpenFileName(self, "Import a preset", filter=PRESET_IMPORT_FILTER)
+        if filename:
+            self._run_job(lambda _report: load_preset(filename), self._store_imported_preset, "Could not import preset")
+
+    def _store_imported_preset(self, preset: Preset) -> None:
+        existing = next((saved for saved in self._saved_presets() if saved.id == preset.id), None)
+        if existing is not None and not self._confirm_preset_action(
+            "Replace Preset?", f"Replace the saved preset “{existing.preset_name}” with the imported copy?",
+        ):
+            return
+        self._run_job(
+            lambda _report: save_named_preset(preset),
+            lambda _path: self._activate_stored_preset("Imported", preset),
+            "Could not import preset",
+        )
+
+    def _activate_stored_preset(self, action: str, preset: Preset) -> None:
+        self.log.appendPlainText(f"{action} preset “{preset.preset_name}”.")
+        self._refresh_presets(preset.id)
+        current = self.preset_combo.currentData()
+        if current is not None and current.id == preset.id:
+            self._apply_preset(current)
+
+    def _export_preset(self) -> None:
+        preset = self.preset_combo.currentData()
+        if preset is None:
+            return
+        filename = re.sub(r"[^\w.-]+", "-", preset.preset_name).strip(".-") or "preset"
+        dialog = QFileDialog(self, "Export preset", "", PRESET_EXPORT_FILTER)
+        dialog.setAcceptMode(QFileDialog.AcceptMode.AcceptSave)
+        dialog.setDefaultSuffix("cloakpreset")
+        dialog.selectFile(f"{filename}.cloakpreset")
+        files = dialog.selectedFiles() if dialog.exec() == QDialog.DialogCode.Accepted else []
+        dialog.deleteLater()
+        if not files:
+            return
+        output = Path(files[0])
+        if output.suffix.lower() not in ("", ".cloakpreset"):
+            self._error("Use a .cloakpreset extension", "Choose a filename ending in .cloakpreset.")
+            return
+        self._run_job(
+            lambda _report: save_preset(preset, output), self._show_exported_preset, "Could not export preset",
+        )
+
+    def _show_exported_preset(self, path: Path) -> None:
+        self.status.setText(f"Exported {path.name}")
+        self.log.appendPlainText(f"Exported preset to {path}")
+
+    def _delete_preset(self) -> None:
+        preset = self.preset_combo.currentData()
+        if preset is None or not self._confirm_preset_action(
+            "Delete Preset?", f"Delete the saved preset “{preset.preset_name}”?",
+        ):
+            return
+
+        def deleted(removed: bool) -> None:
+            message = f"Deleted preset “{preset.preset_name}”." if removed else "Preset was already removed."
+            self.status.setText(message)
+            self.log.appendPlainText(message)
+            self._refresh_presets()
+
+        self._run_job(lambda _report: delete_named_preset(preset.id), deleted, "Could not delete preset")
+
+    def _confirm_preset_action(self, title: str, message: str) -> bool:
+        button = QMessageBox.StandardButton
+        return QMessageBox.question(self, title, message, button.Yes | button.No, button.No) == button.Yes
 
     def _error(self, title: str, message: str) -> None:
         self.status.setText(title)
@@ -992,6 +1233,9 @@ class IpaEditor(QMainWindow):
         self._clear_icon()
         self.status.setText("Ready to patch.")
         self.log.appendPlainText(f"Loaded {path.name}")
+        preset = self.preset_combo.currentData()
+        if self.auto_apply_preset.isChecked() and preset is not None:
+            self._apply_preset(preset)
 
     def _add_clone_suffix(self) -> None:
         field = self.fields["bundle_id"]

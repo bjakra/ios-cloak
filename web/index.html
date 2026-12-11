@@ -99,6 +99,46 @@
 
     <!-- ============ Workspace ============ -->
     <section class="workspace" id="workspace" hidden aria-label="Edit app">
+      <!-- Presets bar -->
+      <article class="card presets-card" id="presets-card" aria-labelledby="presets-title">
+        <div class="presets-bar">
+          <h2 class="card__title presets-bar__title" id="presets-title">
+            <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 3.5h12a1 1 0 011 1V21l-7-4.5L5 21V4.5a1 1 0 011-1z"/></svg>
+            Presets
+          </h2>
+          <div class="presets-bar__select">
+            <label class="visually-hidden" for="preset-select">Saved preset</label>
+            <select class="input select" id="preset-select">
+              <option value="">No preset</option>
+            </select>
+          </div>
+          <label class="presets-auto" for="preset-auto" title="Remember the active preset and apply it automatically whenever you load another .ipa">
+            <input type="checkbox" class="switch switch--sm" id="preset-auto" role="switch">
+            <span>Auto-apply to next .ipa</span>
+          </label>
+          <div class="presets-bar__actions" role="group" aria-label="Preset actions">
+            <button type="button" class="btn btn--soft btn--sm" id="preset-save">
+              <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 4h11l3 3v12a1 1 0 01-1 1H6a1 1 0 01-1-1V4z"/><path d="M8 4v5h7V4M8 20v-6h8v6"/></svg>
+              Save preset…
+            </button>
+            <label class="btn btn--ghost btn--sm" id="preset-import-btn" for="preset-import">
+              <input class="visually-hidden" type="file" id="preset-import" accept=".cloakpreset,.json,application/json">
+              <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v11m0 0l-4.5-4.5M12 15l4.5-4.5M4 17v2a2 2 0 002 2h12a2 2 0 002-2v-2"/></svg>
+              Import .cloakpreset…
+            </label>
+            <button type="button" class="btn btn--ghost btn--sm" id="preset-export" disabled>
+              <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 15V4m0 0L7.5 8.5M12 4l4.5 4.5M4 17v2a2 2 0 002 2h12a2 2 0 002-2v-2"/></svg>
+              Export
+            </button>
+            <button type="button" class="btn btn--ghost btn--sm btn--danger" id="preset-delete" disabled>
+              <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M9 7V4.5h6V7M6.5 7l1 13h9l1-13"/></svg>
+              Delete
+            </button>
+          </div>
+        </div>
+        <p class="presets-status" id="preset-status" aria-live="polite">Save your current edits as a reusable preset, or import a <code>.cloakpreset</code> file.</p>
+      </article>
+
       <div class="workspace__aside">
         <!-- Inspected metadata -->
         <article class="card meta-card" id="meta-card" aria-labelledby="meta-title">
@@ -509,6 +549,86 @@
     </form>
   </dialog>
 
+  <!-- ============ Save preset dialog ============ -->
+  <dialog class="modal modal--compact" id="preset-dialog" aria-labelledby="preset-dialog-title">
+    <form class="modal__inner" id="preset-form" novalidate autocomplete="off">
+      <div class="modal__header">
+        <h2 class="card__title" id="preset-dialog-title">Save preset</h2>
+        <button type="button" class="icon-btn" id="preset-dialog-close" aria-label="Close">
+          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg>
+        </button>
+      </div>
+
+      <div class="modal__body">
+        <div class="preset-edit" id="preset-edit">
+          <div class="field" data-preset-field="name">
+            <div class="field__labelrow"><label class="field__label" for="preset-name">Preset name</label></div>
+            <input class="input" id="preset-name" type="text" maxlength="60" spellcheck="false" enterkeyhint="done" placeholder="e.g. Side-by-side clone">
+            <p class="field__hint" id="preset-name-hint">Saving with an existing name replaces that preset.</p>
+          </div>
+
+          <fieldset class="preset-choice">
+            <legend class="field__label">Bundle ID</legend>
+            <div class="preset-radio">
+              <input type="radio" class="radio" name="presetBundleMode" id="preset-bundle-suffix" value="suffix">
+              <span class="preset-radio__text">
+                <label class="preset-radio__title" for="preset-bundle-suffix">Relative suffix</label>
+                <input class="input input--sm mono" id="preset-suffix" type="text" maxlength="60" spellcheck="false" autocapitalize="off" autocorrect="off" aria-label="Bundle ID suffix" placeholder=".clone">
+                <span class="preset-radio__hint" id="preset-suffix-hint">Works for any app.</span>
+              </span>
+            </div>
+            <label class="preset-radio">
+              <input type="radio" class="radio" name="presetBundleMode" id="preset-bundle-exact" value="exact">
+              <span class="preset-radio__text">
+                <span class="preset-radio__title">Exact bundle ID</span>
+                <span class="preset-radio__hint mono" id="preset-exact-value"></span>
+              </span>
+            </label>
+            <label class="preset-radio">
+              <input type="radio" class="radio" name="presetBundleMode" id="preset-bundle-none" value="none">
+              <span class="preset-radio__text">
+                <span class="preset-radio__title">Don’t change the bundle ID</span>
+              </span>
+            </label>
+          </fieldset>
+
+          <label class="preset-check" id="preset-icon-row">
+            <input type="checkbox" class="check" id="preset-include-icon">
+            <span>
+              <span class="preset-radio__title">Include current custom icon</span>
+              <span class="preset-radio__hint" id="preset-icon-hint"></span>
+            </span>
+          </label>
+
+          <div class="preset-summary">
+            <p class="field__label">Will be saved</p>
+            <div class="changes" id="preset-summary"></div>
+          </div>
+        </div>
+
+        <div class="preset-saved" id="preset-saved" hidden>
+          <span class="result-card__check" aria-hidden="true">
+            <svg viewBox="0 0 24 24"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg>
+          </span>
+          <div>
+            <p class="preset-saved__title" id="preset-saved-title">Preset saved</p>
+            <p class="field__hint">Stored in this browser. Download it to use on another device or in the desktop app.</p>
+          </div>
+        </div>
+      </div>
+
+      <div class="modal__footer">
+        <span class="modal__spacer"></span>
+        <button type="button" class="btn btn--ghost" id="preset-cancel">Cancel</button>
+        <button type="button" class="btn btn--soft" id="preset-download" hidden>
+          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v11m0 0l-4.5-4.5M12 15l4.5-4.5M4 17v2a2 2 0 002 2h12a2 2 0 002-2v-2"/></svg>
+          Download .cloakpreset
+        </button>
+        <button type="submit" class="btn btn--primary" id="preset-submit">Save preset</button>
+      </div>
+    </form>
+  </dialog>
+
   <!-- ============ App Store search dialog ============ -->
   <dialog class="modal modal--search" id="search-dialog" aria-labelledby="search-title">
     <div class="modal__inner">
@@ -575,7 +695,7 @@
         var text = document.getElementById('error-text');
         if (!banner) return;
         title.textContent = 'The IPA engine failed to load';
-        text.textContent = 'Your browser could not load the app scripts (js/app.js, js/ipa-patcher.js, js/icon-editor.js, js/appstore.js or the fflate library from cdn.jsdelivr.net). Check your connection, disable content blockers for this page, use an up-to-date browser, then reload.';
+        text.textContent = 'Your browser could not load the app scripts (js/app.js, js/ipa-patcher.js, js/icon-editor.js, js/appstore.js, js/preset.js or the fflate library from cdn.jsdelivr.net). Check your connection, disable content blockers for this page, use an up-to-date browser, then reload.';
         banner.hidden = false;
         var dz = document.getElementById('dropzone');
         if (dz) dz.classList.add('is-disabled');
