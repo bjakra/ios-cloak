@@ -1,0 +1,407 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>iOS Cloak — Rename, clone &amp; re-icon iOS apps in your browser</title>
+  <meta name="description" content="Edit iOS .ipa files 100% client-side: change the app name, bundle ID, icon, version and common iOS options, then sideload with AltStore, SideStore, Sideloadly, TrollStore or Feather.">
+  <meta name="color-scheme" content="dark light">
+  <meta name="theme-color" content="#0b0d13" media="(prefers-color-scheme: dark)">
+  <meta name="theme-color" content="#f4f5fa" media="(prefers-color-scheme: light)">
+  <meta name="apple-mobile-web-app-title" content="iOS Cloak">
+  <meta name="format-detection" content="telephone=no">
+  <meta property="og:title" content="iOS Cloak">
+  <meta property="og:description" content="Rename, clone and re-icon iOS .ipa files — entirely in your browser.">
+  <link rel="icon" href="assets/logo.svg" type="image/svg+xml">
+  <link rel="apple-touch-icon" href="assets/apple-touch-icon.png">
+  <link rel="stylesheet" href="css/styles.css">
+  <script type="module" src="js/app.js"></script>
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to content</a>
+
+  <!-- Full-window drag overlay -->
+  <div class="drag-overlay" id="drag-overlay" aria-hidden="true">
+    <div class="drag-overlay__inner">
+      <svg class="icon icon--xl" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12m0 0l-4.5-4.5M12 15l4.5-4.5M4 17v2a2 2 0 002 2h12a2 2 0 002-2v-2"/></svg>
+      <p id="drag-overlay-text">Drop your .ipa to load it</p>
+    </div>
+  </div>
+
+  <header class="site-header">
+    <div class="container site-header__inner">
+      <a class="brand" href="./" aria-label="iOS Cloak home">
+        <img class="brand__logo" src="assets/logo.svg" alt="" width="34" height="34">
+        <span class="brand__name">iOS&nbsp;Cloak</span>
+      </a>
+      <span class="pill pill--private" title="Everything happens locally in your browser tab">
+        <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V8a4 4 0 018 0v3"/></svg>
+        100% client-side
+      </span>
+    </div>
+  </header>
+
+  <main id="main" class="container">
+    <!-- Error banner -->
+    <div class="banner banner--error" id="error-banner" role="alert" hidden>
+      <svg class="icon banner__icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9.5"/><path d="M12 7.5v5.5m0 3.4v.1"/></svg>
+      <div class="banner__body">
+        <strong class="banner__title" id="error-title">Something went wrong</strong>
+        <p class="banner__text" id="error-text"></p>
+      </div>
+      <button type="button" class="icon-btn banner__close" id="error-close" aria-label="Dismiss error">
+        <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg>
+      </button>
+    </div>
+
+    <!-- ============ Landing / file picker ============ -->
+    <section class="landing" id="landing" aria-labelledby="hero-title">
+      <div class="hero">
+        <h1 class="hero__title" id="hero-title">Clone, rename &amp; re-icon<br class="hide-sm"> any iOS app.</h1>
+        <p class="hero__lead">Change an <code>.ipa</code>’s name, bundle ID, icon and version — then sideload it next to the original. No uploads, no accounts, no installs.</p>
+      </div>
+
+      <label class="dropzone" id="dropzone" for="ipa-input">
+        <input class="visually-hidden" type="file" id="ipa-input" accept=".ipa,application/octet-stream,application/x-ios-app,application/zip">
+        <span class="dropzone__icon" aria-hidden="true">
+          <svg viewBox="0 0 24 24"><path d="M12 15V4m0 0L7.5 8.5M12 4l4.5 4.5M4 15v3a2 2 0 002 2h12a2 2 0 002-2v-3"/></svg>
+        </span>
+        <span class="dropzone__title" id="dropzone-title"><span class="show-pointer">Drop an <strong>.ipa</strong> here or </span><span class="dropzone__cta">choose a file</span></span>
+        <span class="dropzone__hint" id="dropzone-hint">Decrypted IPA files only · Works offline once loaded</span>
+        <span class="dropzone__loading" aria-hidden="true"><span class="spinner"></span> Reading app bundle…</span>
+      </label>
+
+      <p class="privacy-note">
+        <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3l7.5 3v5.5c0 4.6-3.2 8.4-7.5 9.5-4.3-1.1-7.5-4.9-7.5-9.5V6L12 3z"/><path d="M9 12l2 2 4-4"/></svg>
+        <span><strong>100% client-side, your IPA never leaves your device.</strong> All unzipping, editing and re-zipping happens inside this browser tab.</span>
+      </p>
+
+      <ul class="features" aria-label="Features">
+        <li class="feature">
+          <span class="feature__icon feature__icon--blue" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M4 20h4L19 9a2.8 2.8 0 00-4-4L4 16v4z"/><path d="M13.5 6.5l4 4"/></svg></span>
+          <span><strong>Rename</strong> Info.plist &amp; every localized InfoPlist.strings</span>
+        </li>
+        <li class="feature">
+          <span class="feature__icon feature__icon--violet" aria-hidden="true"><svg viewBox="0 0 24 24"><rect x="8" y="8" width="12" height="12" rx="3"/><path d="M16 8V6a2 2 0 00-2-2H6a2 2 0 00-2 2v8a2 2 0 002 2h2"/></svg></span>
+          <span><strong>Clone</strong> with a new bundle ID — extensions re-prefixed</span>
+        </li>
+        <li class="feature">
+          <span class="feature__icon feature__icon--pink" aria-hidden="true"><svg viewBox="0 0 24 24"><rect x="3.5" y="3.5" width="17" height="17" rx="5"/><circle cx="9" cy="9.5" r="1.6"/><path d="M20 15l-4.5-4.5L6 20"/></svg></span>
+          <span><strong>Re-icon</strong> with all iPhone &amp; iPad sizes generated</span>
+        </li>
+        <li class="feature">
+          <span class="feature__icon feature__icon--green" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M4 7h10m4 0h2M4 17h4m4 0h8"/><circle cx="16" cy="7" r="2"/><circle cx="10" cy="17" r="2"/></svg></span>
+          <span><strong>Tweak</strong> Files sharing, device limits, versions &amp; more</span>
+        </li>
+      </ul>
+    </section>
+
+    <!-- ============ Workspace ============ -->
+    <section class="workspace" id="workspace" hidden aria-label="Edit app">
+      <div class="workspace__aside">
+        <!-- Inspected metadata -->
+        <article class="card meta-card" id="meta-card" aria-labelledby="meta-title">
+          <header class="card__header">
+            <h2 class="card__title" id="meta-title">
+              <span class="step">1</span> Original app
+            </h2>
+            <label class="btn btn--ghost btn--sm" id="change-ipa" for="ipa-input-2">
+              <input class="visually-hidden" type="file" id="ipa-input-2" accept=".ipa,application/octet-stream,application/x-ios-app,application/zip">
+              <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 12a8 8 0 0113.7-5.7L20 8.5M20 4v4.5h-4.5M20 12a8 8 0 01-13.7 5.7L4 15.5M4 20v-4.5h4.5"/></svg>
+              <span class="spinner" hidden></span>
+              <span>Change .ipa</span>
+            </label>
+          </header>
+
+          <div class="meta-head">
+            <div class="app-icon app-icon--lg" id="meta-icon">
+              <img src="data:image/gif;base64,R0lGODlhAQABAAAAACH5BAEKAAEALAAAAAABAAEAAAICTAEAOw==" alt="" id="meta-icon-img" hidden>
+              <span class="app-icon__placeholder" id="meta-icon-placeholder" aria-hidden="true"></span>
+            </div>
+            <div class="meta-head__text">
+              <p class="meta-head__name" id="meta-name">—</p>
+              <p class="meta-head__id mono" id="meta-bundle">—</p>
+              <p class="meta-head__file" id="meta-file"></p>
+            </div>
+          </div>
+
+          <dl class="meta-grid">
+            <div class="meta-grid__item"><dt>Version</dt><dd id="meta-version">—</dd></div>
+            <div class="meta-grid__item"><dt>Build</dt><dd id="meta-build">—</dd></div>
+            <div class="meta-grid__item"><dt>Minimum iOS</dt><dd id="meta-minos">—</dd></div>
+            <div class="meta-grid__item"><dt>Executable</dt><dd id="meta-exec" class="mono">—</dd></div>
+            <div class="meta-grid__item"><dt>PlugIns</dt><dd id="meta-plugins">—</dd></div>
+            <div class="meta-grid__item"><dt>Watch apps</dt><dd id="meta-watch">—</dd></div>
+          </dl>
+
+          <div class="badges" id="meta-badges" role="group" aria-label="Bundle features"></div>
+        </article>
+
+        <!-- Home screen preview -->
+        <article class="card preview-card" aria-labelledby="preview-title">
+          <header class="card__header">
+            <h2 class="card__title" id="preview-title">Home screen preview</h2>
+            <span class="tag" id="install-mode" aria-live="polite"></span>
+          </header>
+          <div class="phone" aria-hidden="true">
+            <div class="phone__screen">
+              <div class="phone__status"><span id="phone-time">9:41</span><span class="phone__status-icons"><i></i><i></i><i></i></span></div>
+              <div class="phone__grid">
+                <div class="hs-app hs-app--ghost"><span class="app-icon app-icon--hs ghost-1"></span><span class="hs-app__label">&nbsp;</span></div>
+                <div class="hs-app hs-app--ghost"><span class="app-icon app-icon--hs ghost-2"></span><span class="hs-app__label">&nbsp;</span></div>
+                <div class="hs-app hs-app--ghost"><span class="app-icon app-icon--hs ghost-3"></span><span class="hs-app__label">&nbsp;</span></div>
+                <div class="hs-app hs-app--ghost"><span class="app-icon app-icon--hs ghost-4"></span><span class="hs-app__label">&nbsp;</span></div>
+                <div class="hs-app" id="hs-original">
+                  <span class="app-icon app-icon--hs"><img src="data:image/gif;base64,R0lGODlhAQABAAAAACH5BAEKAAEALAAAAAABAAEAAAICTAEAOw==" alt="" hidden><span class="app-icon__placeholder"></span></span>
+                  <span class="hs-app__label"></span>
+                </div>
+                <div class="hs-app hs-app--new" id="hs-new">
+                  <span class="app-icon app-icon--hs"><img src="data:image/gif;base64,R0lGODlhAQABAAAAACH5BAEKAAEALAAAAAABAAEAAAICTAEAOw==" alt="" hidden><span class="app-icon__placeholder"></span></span>
+                  <span class="hs-app__label"></span>
+                </div>
+                <div class="hs-app hs-app--ghost"><span class="app-icon app-icon--hs ghost-5"></span><span class="hs-app__label">&nbsp;</span></div>
+                <div class="hs-app hs-app--ghost"><span class="app-icon app-icon--hs ghost-6"></span><span class="hs-app__label">&nbsp;</span></div>
+              </div>
+              <div class="phone__dock">
+                <span class="app-icon app-icon--hs ghost-7"></span><span class="app-icon app-icon--hs ghost-8"></span><span class="app-icon app-icon--hs ghost-9"></span><span class="app-icon app-icon--hs ghost-10"></span>
+              </div>
+            </div>
+          </div>
+          <p class="preview-card__caption" id="preview-caption"></p>
+        </article>
+      </div>
+
+      <div class="workspace__main">
+        <form class="patch-form" id="patch-form" novalidate autocomplete="off">
+          <!-- Identity -->
+          <article class="card" aria-labelledby="identity-title">
+            <header class="card__header">
+              <h2 class="card__title" id="identity-title"><span class="step">2</span> Identity</h2>
+            </header>
+
+            <div class="field" data-field="appName">
+              <div class="field__labelrow">
+                <label class="field__label" for="f-app-name">App name</label>
+                <button type="button" class="reset-btn" data-reset="appName" hidden>Reset</button>
+              </div>
+              <input class="input" id="f-app-name" name="appName" type="text" maxlength="64" spellcheck="false" autocapitalize="words" enterkeyhint="next">
+              <p class="field__hint" id="f-app-name-hint">Shown under the icon. Updates <code>CFBundleDisplayName</code>, <code>CFBundleName</code> and every localized name.</p>
+            </div>
+
+            <div class="field" data-field="bundleId">
+              <div class="field__labelrow">
+                <label class="field__label" for="f-bundle-id">Bundle ID</label>
+                <button type="button" class="reset-btn" data-reset="bundleId" hidden>Reset</button>
+              </div>
+              <div class="input-group">
+                <input class="input mono" id="f-bundle-id" name="bundleId" type="text" maxlength="155" spellcheck="false" autocapitalize="off" autocorrect="off" inputmode="url" enterkeyhint="next" aria-describedby="f-bundle-id-hint">
+                <div class="input-group__actions" role="group" aria-label="Bundle ID helpers">
+                  <button type="button" class="btn btn--soft btn--sm" id="bundle-suffix" title="Append .clone (then .clone2, .clone3…) to the original bundle ID">
+                    <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>
+                    Suffix
+                  </button>
+                  <button type="button" class="btn btn--soft btn--sm" id="bundle-random" title="Append a random suffix to the original bundle ID">
+                    <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="3.5" y="3.5" width="17" height="17" rx="4"/><circle cx="8.5" cy="8.5" r="1.1" class="fill"/><circle cx="15.5" cy="15.5" r="1.1" class="fill"/><circle cx="12" cy="12" r="1.1" class="fill"/></svg>
+                    Randomize
+                  </button>
+                </div>
+              </div>
+              <p class="field__hint" id="f-bundle-id-hint">Change it to install a copy <strong>side-by-side</strong> with the original.</p>
+            </div>
+          </article>
+
+          <!-- Version -->
+          <article class="card" aria-labelledby="version-title">
+            <header class="card__header">
+              <h2 class="card__title" id="version-title"><span class="step">3</span> Version</h2>
+            </header>
+            <div class="field-row">
+              <div class="field" data-field="version">
+                <div class="field__labelrow">
+                  <label class="field__label" for="f-version">Version</label>
+                  <button type="button" class="reset-btn" data-reset="version" hidden>Reset</button>
+                </div>
+                <input class="input mono" id="f-version" name="version" type="text" inputmode="decimal" maxlength="32" spellcheck="false" autocapitalize="off" enterkeyhint="next">
+                <p class="field__hint" id="f-version-hint"><code>CFBundleShortVersionString</code></p>
+              </div>
+              <div class="field" data-field="buildNumber">
+                <div class="field__labelrow">
+                  <label class="field__label" for="f-build">Build number</label>
+                  <button type="button" class="reset-btn" data-reset="buildNumber" hidden>Reset</button>
+                </div>
+                <input class="input mono" id="f-build" name="buildNumber" type="text" inputmode="decimal" maxlength="32" spellcheck="false" autocapitalize="off" enterkeyhint="next">
+                <p class="field__hint" id="f-build-hint"><code>CFBundleVersion</code></p>
+              </div>
+              <div class="field" data-field="minimumOsVersion">
+                <div class="field__labelrow">
+                  <label class="field__label" for="f-minos">Minimum iOS</label>
+                  <button type="button" class="reset-btn" data-reset="minimumOsVersion" hidden>Reset</button>
+                </div>
+                <input class="input mono" id="f-minos" name="minimumOsVersion" type="text" inputmode="decimal" maxlength="16" spellcheck="false" autocapitalize="off" enterkeyhint="done">
+                <p class="field__hint" id="f-minos-hint"><code>MinimumOSVersion</code></p>
+              </div>
+            </div>
+          </article>
+
+          <!-- Icon -->
+          <article class="card" aria-labelledby="icon-title">
+            <header class="card__header">
+              <h2 class="card__title" id="icon-title"><span class="step">4</span> App icon</h2>
+              <span class="tag tag--muted">Optional</span>
+            </header>
+            <div class="icon-picker" id="icon-picker">
+              <label class="icon-picker__drop" for="icon-input" id="icon-drop">
+                <input class="visually-hidden" type="file" id="icon-input" accept="image/png,image/jpeg,image/webp,image/gif,image/heic,image/heif,image/*">
+                <span class="app-icon app-icon--xl icon-picker__preview" id="icon-preview">
+                  <img src="data:image/gif;base64,R0lGODlhAQABAAAAACH5BAEKAAEALAAAAAABAAEAAAICTAEAOw==" alt="Custom icon preview" id="icon-preview-img" hidden>
+                  <span class="icon-picker__empty" id="icon-preview-empty" aria-hidden="true">
+                    <svg viewBox="0 0 24 24"><rect x="3.5" y="3.5" width="17" height="17" rx="5"/><circle cx="9" cy="9.5" r="1.6"/><path d="M20 15l-4.5-4.5L6 20"/></svg>
+                  </span>
+                </span>
+              </label>
+              <div class="icon-picker__body">
+                <p class="icon-picker__title" id="icon-status">No custom icon — the current icon is kept.</p>
+                <p class="field__hint" id="icon-info">Square PNG or JPG, ideally 1024×1024. Non-square images are center-cropped and transparency is filled with white (iOS requires opaque icons). <code>Assets.car</code> is kept for in-app graphics.</p>
+                <div class="icon-picker__actions">
+                  <label class="btn btn--soft btn--sm" for="icon-input">
+                    <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 15V4m0 0L7.5 8.5M12 4l4.5 4.5M4 15v3a2 2 0 002 2h12a2 2 0 002-2v-3"/></svg>
+                    <span id="icon-choose-label">Choose image</span>
+                  </label>
+                  <button type="button" class="btn btn--ghost btn--sm" id="icon-remove" hidden>Remove</button>
+                </div>
+              </div>
+            </div>
+          </article>
+
+          <!-- Options -->
+          <article class="card" aria-labelledby="options-title">
+            <header class="card__header">
+              <h2 class="card__title" id="options-title"><span class="step">5</span> iOS options</h2>
+            </header>
+            <div class="toggles">
+              <label class="toggle">
+                <span class="toggle__text">
+                  <span class="toggle__title">Strip PlugIns &amp; Watch extensions</span>
+                  <span class="toggle__desc" id="opt-strip-ext-desc">Removes <code>PlugIns/</code> and <code>Watch/</code>. Saves App ID slots on free Apple accounts (widgets, share sheets &amp; Watch app stop working).</span>
+                </span>
+                <input type="checkbox" class="switch" id="opt-strip-ext" name="stripExtensions" role="switch">
+              </label>
+              <label class="toggle">
+                <span class="toggle__text">
+                  <span class="toggle__title">Enable Files app sharing</span>
+                  <span class="toggle__desc" id="opt-files-desc">Shows the app’s Documents folder in Files &amp; Finder (<code>UIFileSharingEnabled</code> + <code>LSSupportsOpeningDocumentsInPlace</code>).</span>
+                </span>
+                <input type="checkbox" class="switch" id="opt-files" name="enableFileSharing" role="switch">
+              </label>
+              <label class="toggle">
+                <span class="toggle__text">
+                  <span class="toggle__title">Remove UISupportedDevices</span>
+                  <span class="toggle__desc" id="opt-devices-desc">Drops the device allow-list so the app installs on any compatible iPhone or iPad.</span>
+                </span>
+                <input type="checkbox" class="switch" id="opt-devices" name="removeSupportedDevices" role="switch">
+              </label>
+              <label class="toggle">
+                <span class="toggle__text">
+                  <span class="toggle__title">Strip _CodeSignature <span class="tag tag--accent">Recommended</span></span>
+                  <span class="toggle__desc" id="opt-codesig-desc">Removes the now-invalid old signatures so your sideloader signs a clean bundle.</span>
+                </span>
+                <input type="checkbox" class="switch" id="opt-codesig" name="stripCodeSignature" role="switch" checked>
+              </label>
+            </div>
+          </article>
+
+          <!-- Action -->
+          <div class="action-bar">
+            <div class="changes" id="changes" aria-live="polite"></div>
+            <button type="submit" class="btn btn--primary btn--lg" id="patch-btn">
+              <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M13 3L5 13.5h6L10 21l8-10.5h-6L13 3z"/></svg>
+              <span id="patch-btn-label">Build patched .ipa</span>
+            </button>
+          </div>
+        </form>
+
+        <!-- Progress -->
+        <article class="card progress-card" id="progress-card" hidden aria-labelledby="progress-title">
+          <header class="card__header">
+            <h2 class="card__title" id="progress-title">Patching</h2>
+            <span class="progress-card__pct mono" id="progress-pct">0%</span>
+          </header>
+          <div class="progress" id="progress" role="progressbar" aria-labelledby="progress-title" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
+            <div class="progress__bar" id="progress-bar"></div>
+          </div>
+          <p class="progress-card__status" id="progress-status" aria-live="polite">Starting…</p>
+          <details class="log-wrap" id="log-wrap" open>
+            <summary>Status log</summary>
+            <ol class="log mono" id="log"></ol>
+          </details>
+        </article>
+
+        <!-- Result -->
+        <article class="card result-card" id="result-card" hidden aria-labelledby="result-title" tabindex="-1">
+          <div class="result-card__head">
+            <span class="result-card__check" aria-hidden="true">
+              <svg viewBox="0 0 24 24"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg>
+            </span>
+            <div>
+              <h2 class="card__title" id="result-title">Your patched app is ready</h2>
+              <p class="result-card__file mono" id="result-file"></p>
+            </div>
+          </div>
+          <p class="banner banner--warn result-card__stale" id="result-stale" hidden>
+            You changed settings after this build — build again to include them.
+          </p>
+          <div class="result-card__actions">
+            <a class="btn btn--primary btn--lg" id="download-btn" href="#" download>
+              <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v11m0 0l-4.5-4.5M12 15l4.5-4.5M4 17v2a2 2 0 002 2h12a2 2 0 002-2v-2"/></svg>
+              Download patched .ipa
+            </a>
+            <button type="button" class="btn btn--soft btn--lg" id="share-btn" hidden>
+              <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 15V3m0 0L8 7m4-4l4 4M6 11H5a1 1 0 00-1 1v8a1 1 0 001 1h14a1 1 0 001-1v-8a1 1 0 00-1-1h-1"/></svg>
+              Share / Open in…
+            </button>
+          </div>
+          <h3 class="result-card__subtitle">Changes applied</h3>
+          <ul class="summary" id="summary"></ul>
+          <div class="sideload">
+            <h3 class="result-card__subtitle">Next: sign &amp; install</h3>
+            <p>The original signature is no longer valid, so install the <code>.ipa</code> with a signing sideloader:</p>
+            <ul class="sideload__tools">
+              <li>AltStore</li><li>SideStore</li><li>Sideloadly</li><li>TrollStore</li><li>Feather</li>
+            </ul>
+            <p class="field__hint">On iPhone, Safari saves downloads to <strong>Files › Downloads</strong> — open the <code>.ipa</code> from there or use “Share / Open in…”. Free Apple IDs allow 3 sideloaded apps and 10 App IDs per week; every extension uses an App ID.</p>
+          </div>
+        </article>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container">
+      <p>iOS Cloak runs entirely in your browser — no uploads, no tracking. Input <code>.ipa</code> files must be decrypted. Only modify apps you have the right to use.</p>
+    </div>
+  </footer>
+
+  <noscript>
+    <div class="noscript">iOS Cloak needs JavaScript enabled to edit .ipa files locally in your browser.</div>
+  </noscript>
+
+  <!-- Boot watchdog: surfaces a friendly error if the ES module graph fails to load
+       (old browser, content blocker, offline CDN). app.js sets window.__iosCloakBooted. -->
+  <script>
+    window.addEventListener('load', function () {
+      setTimeout(function () {
+        if (window.__iosCloakBooted) return;
+        var banner = document.getElementById('error-banner');
+        var title = document.getElementById('error-title');
+        var text = document.getElementById('error-text');
+        if (!banner) return;
+        title.textContent = 'The IPA engine failed to load';
+        text.textContent = 'Your browser could not load the app scripts (js/app.js, js/ipa-patcher.js or the fflate library from cdn.jsdelivr.net). Check your connection, disable content blockers for this page, use an up-to-date browser, then reload.';
+        banner.hidden = false;
+        var dz = document.getElementById('dropzone');
+        if (dz) dz.classList.add('is-disabled');
+      }, 50);
+    });
+  </script>
+</body>
+</html>

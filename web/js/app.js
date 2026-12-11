@@ -1,0 +1,1058 @@
+/**
+ * iOS Cloak — Web UI controller.
+ *
+ * Pure DOM glue around the engine in ./ipa-patcher.js (SPEC.md §3).
+ * Everything runs locally in the browser tab; nothing is uploaded.
+ */
+import { inspectIpa, patchIpa } from './ipa-patcher.js';
+
+/* -------------------------------------------------------------------------- */
+/* DOM                                                                        */
+/* -------------------------------------------------------------------------- */
+
+const $ = (sel, root = document) => root.querySelector(sel);
+
+const el = {
+  body: document.body,
+  landing: $('#landing'),
+  workspace: $('#workspace'),
+  dropzone: $('#dropzone'),
+  ipaInput: $('#ipa-input'),
+  ipaInput2: $('#ipa-input-2'),
+  changeIpa: $('#change-ipa'),
+  dragOverlayText: $('#drag-overlay-text'),
+
+  errorBanner: $('#error-banner'),
+  errorTitle: $('#error-title'),
+  errorText: $('#error-text'),
+  errorClose: $('#error-close'),
+
+  metaIcon: $('#meta-icon'),
+  metaName: $('#meta-name'),
+  metaBundle: $('#meta-bundle'),
+  metaFile: $('#meta-file'),
+  metaVersion: $('#meta-version'),
+  metaBuild: $('#meta-build'),
+  metaMinOs: $('#meta-minos'),
+  metaExec: $('#meta-exec'),
+  metaPlugins: $('#meta-plugins'),
+  metaWatch: $('#meta-watch'),
+  metaBadges: $('#meta-badges'),
+
+  installMode: $('#install-mode'),
+  previewCaption: $('#preview-caption'),
+  hsOriginal: $('#hs-original'),
+  hsNew: $('#hs-new'),
+
+  form: $('#patch-form'),
+  appName: $('#f-app-name'),
+  bundleId: $('#f-bundle-id'),
+  version: $('#f-version'),
+  buildNumber: $('#f-build'),
+  minimumOsVersion: $('#f-minos'),
+  bundleSuffix: $('#bundle-suffix'),
+  bundleRandom: $('#bundle-random'),
+
+  iconPicker: $('#icon-picker'),
+  iconInput: $('#icon-input'),
+  iconPreviewImg: $('#icon-preview-img'),
+  iconPreviewEmpty: $('#icon-preview-empty'),
+  iconStatus: $('#icon-status'),
+  iconInfo: $('#icon-info'),
+  iconRemove: $('#icon-remove'),
+  iconChooseLabel: $('#icon-choose-label'),
+
+  optStripExt: $('#opt-strip-ext'),
+  optFiles: $('#opt-files'),
+  optDevices: $('#opt-devices'),
+  optCodesig: $('#opt-codesig'),
+
+  changes: $('#changes'),
+  patchBtn: $('#patch-btn'),
+  patchBtnLabel: $('#patch-btn-label'),
+
+  progressCard: $('#progress-card'),
+  progress: $('#progress'),
+  progressBar: $('#progress-bar'),
+  progressPct: $('#progress-pct'),
+  progressStatus: $('#progress-status'),
+  progressTitle: $('#progress-title'),
+  log: $('#log'),
+
+  resultCard: $('#result-card'),
+  resultFile: $('#result-file'),
+  resultStale: $('#result-stale'),
+  downloadBtn: $('#download-btn'),
+  shareBtn: $('#share-btn'),
+  summary: $('#summary'),
+};
+
+/** Text fields: form key (== patchIpa option name == inspectIpa key) → input. */
+const TEXT_FIELDS = ['appName', 'bundleId', 'version', 'buildNumber', 'minimumOsVersion'];
+
+const OPTION_NOTES = {
+  stripExtensions: makeNote('#opt-strip-ext-desc'),
+  enableFileSharing: makeNote('#opt-files-desc'),
+  removeSupportedDevices: makeNote('#opt-devices-desc'),
+  stripCodeSignature: makeNote('#opt-codesig-desc'),
+};
+
+/** Default hint HTML (static strings authored in index.html) so we can restore it. */
+const DEFAULT_HINTS = Object.fromEntries(
+  TEXT_FIELDS.map((key) => [key, hintFor(key).innerHTML]),
+);
+
+/* -------------------------------------------------------------------------- */
+/* State                                                                      */
+/* -------------------------------------------------------------------------- */
+
+const state = {
+  file: null,          // original File
+  meta: null,          // inspectIpa() result
+  metaIconOk: false,   // whether meta.iconDataUrl actually decoded
+  iconFile: null,      // custom icon File
+  iconUrl: null,       // object URL for custom icon preview
+  iconDims: null,      // { w, h }
+  resultUrl: null,     // object URL of the patched blob
+  resultShareFile: null,
+  builtSignature: null,
+  busy: false,
+  loading: false,
+};
+
+/* -------------------------------------------------------------------------- */
+/* Utilities                                                                  */
+/* -------------------------------------------------------------------------- */
+
+class UserError extends Error {
+  constructor(title, message) {
+    super(message);
+    this.name = 'UserError';
+    this.title = title;
+  }
+}
+
+function hintFor(key) {
+  return $(`.field[data-field="${key}"] .field__hint`);
+}
+
+function fieldFor(key) {
+  return $(`.field[data-field="${key}"]`);
+}
+
+function makeNote(descSelector) {
+  const note = document.createElement('span');
+  note.className = 'note';
+  note.hidden = true;
+  $(descSelector).appendChild(note);
+  return note;
+}
+
+function setNote(note, text, tone = '') {
+  note.textContent = text || '';
+  note.hidden = !text;
+  note.className = tone ? `note note--${tone}` : 'note';
+}
+
+function formatBytes(bytes) {
+  if (!Number.isFinite(bytes) || bytes < 0) return '';
+  if (bytes < 1024) return `${bytes} B`;
+  const units = ['KB', 'MB', 'GB'];
+  let v = bytes / 1024;
+  let i = 0;
+  while (v >= 1024 && i < units.length - 1) { v /= 1024; i++; }
+  return `${v >= 100 ? v.toFixed(0) : v.toFixed(1)} ${units[i]}`;
+}
+
+function plural(n, one, many = `${one}s`) {
+  return `${n} ${n === 1 ? one : many}`;
+}
+
+function errorMessage(err) {
+  if (!err) return 'Unknown error.';
+  const msg = typeof err === 'string' ? err : (err.message || String(err));
+  if (err.name === 'RangeError' || /out of memory|allocation|array buffer/i.test(msg)) {
+    return `${msg} — the .ipa may be too large for this browser’s memory. Try a desktop browser or close other tabs.`;
+  }
+  return msg;
+}
+
+function hueFor(text) {
+  let h = 0;
+  for (const ch of text || '') h = (h * 31 + ch.codePointAt(0)) >>> 0;
+  return h % 360;
+}
+
+function initialOf(name) {
+  const first = Array.from((name || '').trim())[0];
+  return first ? first.toLocaleUpperCase() : '';
+}
+
+function randomToken(len = 6) {
+  const letters = 'abcdefghijklmnopqrstuvwxyz';
+  const alnum = `${letters}0123456789`;
+  const bytes = new Uint8Array(len);
+  crypto.getRandomValues(bytes);
+  let out = letters[bytes[0] % letters.length];
+  for (let i = 1; i < len; i++) out += alnum[bytes[i] % alnum.length];
+  return out;
+}
+
+function isProbablyImage(file) {
+  return (file.type && file.type.startsWith('image/')) ||
+    /\.(png|jpe?g|webp|gif|heic|heif|bmp|avif|tiff?)$/i.test(file.name || '');
+}
+
+function isIOS() {
+  return /iPad|iPhone|iPod/.test(navigator.userAgent) ||
+    (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+}
+
+function loadImage(src) {
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    img.onload = () => resolve({ w: img.naturalWidth, h: img.naturalHeight });
+    img.onerror = () => reject(new Error('Image could not be decoded'));
+    img.src = src;
+  });
+}
+
+/**
+ * Fill an `.app-icon` container (img + placeholder) with an image or a
+ * lettered gradient placeholder. Falls back automatically if the image fails
+ * to decode (e.g. Apple's CgBI-optimized PNGs, which browsers can't render).
+ */
+function paintIcon(container, src, name, onFail) {
+  const img = $('img', container);
+  const ph = $('.app-icon__placeholder', container);
+  ph.textContent = initialOf(name);
+  ph.style.setProperty('--ph-hue', String(hueFor(name || '?')));
+  if (!src) {
+    img.hidden = true;
+    img.removeAttribute('src');
+    return;
+  }
+  if (img.getAttribute('src') === src && !img.hidden) return;
+  img.onerror = () => {
+    img.hidden = true;
+    img.removeAttribute('src');
+    if (onFail) onFail();
+  };
+  img.onload = () => { img.hidden = false; };
+  img.hidden = false;
+  img.src = src;
+}
+
+/* -------------------------------------------------------------------------- */
+/* Error banner                                                               */
+/* -------------------------------------------------------------------------- */
+
+function showError(title, message) {
+  el.errorTitle.textContent = title || 'Something went wrong';
+  el.errorText.textContent = message || '';
+  el.errorBanner.hidden = false;
+  // Restart the entrance animation so repeated errors are noticeable.
+  el.errorBanner.style.animation = 'none';
+  void el.errorBanner.offsetWidth;
+  el.errorBanner.style.animation = '';
+  el.errorBanner.scrollIntoView({ behavior: 'smooth', block: 'center' });
+}
+
+function hideError() {
+  el.errorBanner.hidden = true;
+}
+
+/* -------------------------------------------------------------------------- */
+/* Loading an .ipa                                                            */
+/* -------------------------------------------------------------------------- */
+
+function setLoading(on) {
+  state.loading = on;
+  el.dropzone.classList.toggle('is-loading', on);
+  el.dropzone.setAttribute('aria-busy', String(on));
+  el.changeIpa.classList.toggle('is-loading', on);
+  el.changeIpa.classList.toggle('is-disabled', on);
+  $('.spinner', el.changeIpa).hidden = !on;
+  $('.icon', el.changeIpa).style.display = on ? 'none' : '';
+}
+
+async function loadIpa(file) {
+  if (!file) return;
+  if (state.busy || state.loading) return;
+  hideError();
+
+  if (isProbablyImage(file)) {
+    showError('That’s an image, not an .ipa',
+      state.meta
+        ? `To use “${file.name}” as the app icon, drop it on the App icon section or choose it there.`
+        : 'Load an .ipa first, then pick this image as the custom app icon.');
+    return;
+  }
+
+  setLoading(true);
+  try {
+    const buffer = await file.arrayBuffer();
+    const head = new Uint8Array(buffer, 0, Math.min(4, buffer.byteLength));
+    if (head.length < 4 || head[0] !== 0x50 || head[1] !== 0x4b) {
+      throw new UserError('Not a valid .ipa',
+        `“${file.name}” isn’t a ZIP archive. An .ipa is a ZIP file containing Payload/<App>.app/.`);
+    }
+
+    const meta = await inspectIpa(buffer);
+    if (!meta || typeof meta !== 'object') throw new Error('The engine returned no metadata.');
+
+    state.file = file;
+    state.meta = meta;
+    resetResult();
+    clearIcon({ silent: true });
+    renderMeta();
+    fillForm();
+    showWorkspace();
+  } catch (err) {
+    if (!(err instanceof UserError)) console.error(err);
+    showError(err.title || 'Couldn’t read this .ipa', errorMessage(err));
+  } finally {
+    setLoading(false);
+    el.ipaInput.value = '';
+    el.ipaInput2.value = '';
+  }
+}
+
+function showWorkspace() {
+  const wasHidden = el.workspace.hidden;
+  el.landing.hidden = true;
+  el.workspace.hidden = false;
+  if (wasHidden) window.scrollTo({ top: 0, behavior: 'auto' });
+}
+
+/* -------------------------------------------------------------------------- */
+/* Metadata card                                                              */
+/* -------------------------------------------------------------------------- */
+
+function renderMeta() {
+  const m = state.meta;
+  const name = m.appName || m.executableName || 'Untitled app';
+
+  state.metaIconOk = Boolean(m.iconDataUrl);
+  paintIcon(el.metaIcon, m.iconDataUrl, name, () => {
+    state.metaIconOk = false;
+    updatePreview();
+  });
+
+  el.metaName.textContent = name;
+  el.metaBundle.textContent = m.bundleId || 'No bundle identifier';
+  el.metaFile.textContent = [state.file.name, formatBytes(state.file.size), m.appDir]
+    .filter(Boolean).join(' · ');
+  el.metaVersion.textContent = m.version || '—';
+  el.metaBuild.textContent = m.buildNumber || '—';
+  el.metaMinOs.textContent = m.minimumOsVersion ? `iOS ${m.minimumOsVersion}` : '—';
+  el.metaExec.textContent = m.executableName || '—';
+  el.metaExec.title = m.executableName || '';
+  el.metaPlugins.textContent = String(m.pluginsCount ?? 0);
+  el.metaWatch.textContent = String(m.watchCount ?? 0);
+
+  const badges = [];
+  badges.push(m.hasAssetsCar
+    ? ['info', 'Assets.car · preserved', 'Compiled asset catalog found. It is kept so in-app graphics keep working.']
+    : ['', 'No Assets.car', 'This bundle has no compiled asset catalog.']);
+  const ext = (m.pluginsCount || 0) + (m.watchCount || 0);
+  if (ext > 0) badges.push(['info', plural(ext, 'extension'), 'Each extension needs its own App ID when signing.']);
+  badges.push(m.fileSharingEnabled
+    ? ['ok', 'Files sharing on', 'UIFileSharingEnabled is already true.']
+    : ['', 'Files sharing off', 'UIFileSharingEnabled is not set.']);
+  badges.push(m.hasSupportedDevices
+    ? ['warn', 'Device allow-list', 'UISupportedDevices restricts which devices can install this app.']
+    : ['ok', 'Any device', 'No UISupportedDevices restriction.']);
+  if (!m.iconDataUrl) badges.push(['', 'Icon in Assets.car only', 'No loose PNG icon was found to preview.']);
+
+  el.metaBadges.replaceChildren(...badges.map(([tone, text, title]) => {
+    const b = document.createElement('span');
+    b.className = tone ? `badge badge--${tone}` : 'badge';
+    b.textContent = text;
+    b.title = title;
+    return b;
+  }));
+}
+
+/* -------------------------------------------------------------------------- */
+/* Form                                                                       */
+/* -------------------------------------------------------------------------- */
+
+function fillForm() {
+  const m = state.meta;
+  for (const key of TEXT_FIELDS) {
+    el[key].value = m[key] || '';
+    el[key].placeholder = m[key] || placeholderFor(key);
+  }
+  el.optStripExt.checked = false;
+  el.optFiles.checked = false;
+  el.optDevices.checked = false;
+  el.optCodesig.checked = true;
+  onFormChange();
+}
+
+function placeholderFor(key) {
+  return {
+    appName: 'My App',
+    bundleId: 'com.example.app',
+    version: '1.0',
+    buildNumber: '1',
+    minimumOsVersion: '15.0',
+  }[key];
+}
+
+function originalOf(key) {
+  return (state.meta && state.meta[key]) || '';
+}
+
+function valueOf(key) {
+  return el[key].value.trim();
+}
+
+function isChanged(key) {
+  const v = valueOf(key);
+  return v !== '' && v !== originalOf(key);
+}
+
+const VERSION_RE = /^\d+(\.\d+){0,2}$/;
+const BUNDLE_CHARS_RE = /^[A-Za-z0-9.-]+$/;
+
+/** @returns {{ level: ''|'ok'|'warn'|'invalid', html?: string, text?: string }} */
+function validateField(key) {
+  const v = valueOf(key);
+  const orig = originalOf(key);
+  const m = state.meta;
+
+  if (v === '') {
+    return orig
+      ? { level: 'warn', text: `Empty — the original value “${orig}” will be kept.` }
+      : { level: '' };
+  }
+
+  switch (key) {
+    case 'appName': {
+      if (v.length > 15 && isChanged(key)) {
+        return { level: 'warn', text: 'Long names get truncated with “…” on the Home Screen.' };
+      }
+      return { level: '' };
+    }
+    case 'bundleId': {
+      if (!BUNDLE_CHARS_RE.test(v)) {
+        return { level: 'invalid', text: 'Only letters A–Z, digits 0–9, hyphens (-) and periods (.) are allowed.' };
+      }
+      if (v.startsWith('.') || v.endsWith('.') || v.includes('..')) {
+        return { level: 'invalid', text: 'Bundle ID can’t start or end with a period or contain empty segments.' };
+      }
+      if (!isChanged(key)) return { level: '' };
+      if (!v.includes('.')) {
+        return { level: 'warn', text: 'Use reverse-DNS style, e.g. com.yourname.app.' };
+      }
+      const ext = (m.pluginsCount || 0) + (m.watchCount || 0);
+      let text = 'New ID — this copy installs side-by-side with the original.';
+      if (ext > 0) {
+        text += el.optStripExt.checked
+          ? ` ${plural(ext, 'extension')} will be stripped.`
+          : ` ${plural(ext, 'extension ID')} will be re-prefixed to match.`;
+      }
+      return { level: 'ok', text };
+    }
+    case 'version':
+    case 'buildNumber': {
+      if (!VERSION_RE.test(v)) {
+        return { level: 'warn', text: 'Apple expects up to three period-separated integers, e.g. 1.4.2.' };
+      }
+      return { level: '' };
+    }
+    case 'minimumOsVersion': {
+      if (!VERSION_RE.test(v)) {
+        return { level: 'invalid', text: 'Use a numeric iOS version such as 15.0 or 16.4.' };
+      }
+      if (orig && VERSION_RE.test(orig) && compareVersions(v, orig) < 0) {
+        return { level: 'warn', text: `Lower than the original (${orig}). The app may crash if it uses newer iOS APIs.` };
+      }
+      return { level: '' };
+    }
+    default:
+      return { level: '' };
+  }
+}
+
+function compareVersions(a, b) {
+  const pa = a.split('.').map(Number);
+  const pb = b.split('.').map(Number);
+  for (let i = 0; i < Math.max(pa.length, pb.length); i++) {
+    const d = (pa[i] || 0) - (pb[i] || 0);
+    if (d) return d;
+  }
+  return 0;
+}
+
+/** Validate & decorate every field. Returns the first invalid key, if any. */
+function renderValidation() {
+  let firstInvalid = null;
+  for (const key of TEXT_FIELDS) {
+    const field = fieldFor(key);
+    const hint = hintFor(key);
+    const res = validateField(key);
+    const changed = isChanged(key);
+
+    field.classList.toggle('is-changed', changed);
+    field.classList.toggle('is-invalid', res.level === 'invalid');
+    field.classList.toggle('is-warn', res.level === 'warn');
+    field.classList.toggle('is-ok', res.level === 'ok');
+    el[key].setAttribute('aria-invalid', String(res.level === 'invalid'));
+
+    const resetBtn = $(`[data-reset="${key}"]`, field);
+    resetBtn.hidden = el[key].value === originalOf(key);
+
+    if (res.text) hint.textContent = res.text;
+    else hint.innerHTML = DEFAULT_HINTS[key];
+
+    if (res.level === 'invalid' && !firstInvalid) firstInvalid = key;
+  }
+  return firstInvalid;
+}
+
+function renderOptionNotes() {
+  const m = state.meta;
+  if (!m) return;
+  const plugins = m.pluginsCount || 0;
+  const watch = m.watchCount || 0;
+
+  if (plugins + watch === 0) {
+    setNote(OPTION_NOTES.stripExtensions, 'This app has no PlugIns or Watch apps — nothing to strip.');
+  } else {
+    const found = [plugins && plural(plugins, 'PlugIn'), watch && plural(watch, 'Watch app')].filter(Boolean).join(' + ');
+    setNote(OPTION_NOTES.stripExtensions,
+      el.optStripExt.checked ? `${found} will be removed.` : `Found ${found}.`,
+      el.optStripExt.checked ? 'warn' : '');
+  }
+
+  setNote(OPTION_NOTES.enableFileSharing,
+    m.fileSharingEnabled ? 'Already enabled in this app.' : '',
+    'ok');
+
+  setNote(OPTION_NOTES.removeSupportedDevices,
+    m.hasSupportedDevices ? 'This app currently restricts supported devices.' : 'This app has no device allow-list.',
+    m.hasSupportedDevices ? 'warn' : '');
+
+  setNote(OPTION_NOTES.stripCodeSignature,
+    el.optCodesig.checked ? '' : 'Leaving stale signatures can make some sideloaders fail to sign.',
+    'warn');
+}
+
+/** Options object exactly per SPEC.md §3 patchIpa(). Only changed text fields are sent. */
+function collectOptions() {
+  const options = {
+    stripExtensions: el.optStripExt.checked,
+    enableFileSharing: el.optFiles.checked,
+    removeSupportedDevices: el.optDevices.checked,
+    stripCodeSignature: el.optCodesig.checked,
+    iconFile: state.iconFile || null,
+  };
+  for (const key of TEXT_FIELDS) {
+    if (isChanged(key)) options[key] = valueOf(key);
+  }
+  return options;
+}
+
+function signatureOf(options) {
+  const icon = options.iconFile
+    ? `${options.iconFile.name}|${options.iconFile.size}|${options.iconFile.lastModified}`
+    : null;
+  return JSON.stringify({ ...options, iconFile: icon });
+}
+
+function renderChanges(options) {
+  const chips = [];
+  const add = (text, muted = false) => chips.push([text, muted]);
+  if (options.appName) add(`Name → ${options.appName}`);
+  if (options.bundleId) add(`ID → ${options.bundleId}`);
+  if (options.version) add(`Version ${options.version}`);
+  if (options.buildNumber) add(`Build ${options.buildNumber}`);
+  if (options.minimumOsVersion) add(`iOS ${options.minimumOsVersion}+`);
+  if (options.iconFile) add('New icon');
+  if (options.stripExtensions) add('Strip extensions');
+  if (options.enableFileSharing) add('Files sharing');
+  if (options.removeSupportedDevices) add('Any device');
+  const edits = chips.length;
+  if (options.stripCodeSignature) add('Strip signatures', true);
+
+  const nodes = [];
+  const label = document.createElement('span');
+  label.className = 'changes__label';
+  label.textContent = edits ? `${plural(edits, 'change')}:` : 'No edits yet';
+  nodes.push(label);
+  for (const [text, muted] of chips) {
+    const chip = document.createElement('span');
+    chip.className = muted ? 'chip chip--muted' : 'chip';
+    chip.textContent = text;
+    chip.title = text;
+    nodes.push(chip);
+  }
+  el.changes.replaceChildren(...nodes);
+}
+
+function onFormChange() {
+  if (!state.meta) return;
+  const invalid = renderValidation();
+  renderOptionNotes();
+  const options = collectOptions();
+  renderChanges(options);
+  updatePreview();
+  el.patchBtn.disabled = state.busy || Boolean(invalid);
+
+  if (!el.resultCard.hidden) {
+    el.resultStale.hidden = signatureOf(options) === state.builtSignature;
+  }
+}
+
+/* -------------------------------------------------------------------------- */
+/* Bundle ID helpers                                                          */
+/* -------------------------------------------------------------------------- */
+
+function baseBundleId() {
+  return originalOf('bundleId') || 'com.example.app';
+}
+
+function applySuffix() {
+  const base = baseBundleId();
+  const cur = valueOf('bundleId');
+  const prefix = `${base}.clone`;
+  let next = prefix;
+  if (cur.startsWith(prefix)) {
+    const tail = cur.slice(prefix.length);
+    if (tail === '') next = `${prefix}2`;
+    else if (/^\d+$/.test(tail)) next = `${prefix}${Number(tail) + 1}`;
+  }
+  setBundleId(next);
+}
+
+function applyRandom() {
+  setBundleId(`${baseBundleId()}.${randomToken(6)}`);
+}
+
+function setBundleId(value) {
+  el.bundleId.value = value;
+  onFormChange();
+  el.bundleId.focus({ preventScroll: true });
+  // Put the caret at the end so the new suffix is visible on narrow screens.
+  try { el.bundleId.setSelectionRange(value.length, value.length); } catch { /* ignore */ }
+  el.bundleId.scrollLeft = el.bundleId.scrollWidth;
+}
+
+/* -------------------------------------------------------------------------- */
+/* Custom icon                                                                */
+/* -------------------------------------------------------------------------- */
+
+async function setIcon(file) {
+  if (!file) return;
+  if (!state.meta) {
+    showError('Load an .ipa first', 'Choose the app to patch before picking a custom icon.');
+    return;
+  }
+  if (!isProbablyImage(file)) {
+    showError('Unsupported icon file', `“${file.name}” doesn’t look like an image. Use a PNG or JPG.`);
+    return;
+  }
+  const url = URL.createObjectURL(file);
+  let dims;
+  try {
+    dims = await loadImage(url);
+  } catch {
+    URL.revokeObjectURL(url);
+    showError('Couldn’t read that image',
+      `Your browser can’t decode “${file.name}”. Convert it to PNG or JPG and try again.`);
+    return;
+  } finally {
+    el.iconInput.value = '';
+  }
+  hideError();
+  if (state.iconUrl) URL.revokeObjectURL(state.iconUrl);
+  state.iconFile = file;
+  state.iconUrl = url;
+  state.iconDims = dims;
+
+  el.iconPreviewImg.src = url;
+  el.iconPreviewImg.hidden = false;
+  el.iconPreviewEmpty.hidden = true;
+  el.iconPicker.classList.add('has-icon');
+  el.iconRemove.hidden = false;
+  el.iconChooseLabel.textContent = 'Replace';
+
+  const warnings = [];
+  if (dims.w !== dims.h) warnings.push('not square — it will be center-cropped');
+  if (Math.min(dims.w, dims.h) < 1024) warnings.push('below 1024×1024 — it will be upscaled');
+  el.iconStatus.textContent = file.name || 'Custom icon';
+  el.iconStatus.classList.toggle('is-warn', warnings.length > 0);
+  const kind = (file.type || '').replace('image/', '').toUpperCase() || 'Image';
+  const info = `${dims.w}×${dims.h} · ${kind} · ${formatBytes(file.size)}`;
+  el.iconInfo.textContent = warnings.length
+    ? `${info}. Heads-up: ${warnings.join('; ')}.`
+    : `${info}. Transparent areas become white; all iPhone & iPad sizes are generated.`;
+
+  bumpNewTile();
+  onFormChange();
+}
+
+function clearIcon({ silent = false } = {}) {
+  if (state.iconUrl) URL.revokeObjectURL(state.iconUrl);
+  state.iconFile = null;
+  state.iconUrl = null;
+  state.iconDims = null;
+  el.iconPreviewImg.hidden = true;
+  el.iconPreviewImg.removeAttribute('src');
+  el.iconPreviewEmpty.hidden = false;
+  el.iconPicker.classList.remove('has-icon');
+  el.iconRemove.hidden = true;
+  el.iconChooseLabel.textContent = 'Choose image';
+  el.iconStatus.textContent = 'No custom icon — the current icon is kept.';
+  el.iconStatus.classList.remove('is-warn');
+  el.iconInfo.innerHTML = DEFAULT_ICON_INFO;
+  el.iconInput.value = '';
+  if (!silent) onFormChange();
+}
+
+const DEFAULT_ICON_INFO = el.iconInfo.innerHTML;
+
+/* -------------------------------------------------------------------------- */
+/* Home screen preview                                                        */
+/* -------------------------------------------------------------------------- */
+
+function updatePreview() {
+  const m = state.meta;
+  if (!m) return;
+  const origName = m.appName || m.executableName || 'App';
+  const newName = valueOf('appName') || origName;
+  const origIcon = state.metaIconOk ? m.iconDataUrl : null;
+  const sideBySide = isChanged('bundleId') && validateField('bundleId').level !== 'invalid';
+
+  paintIcon($('.app-icon', el.hsOriginal), origIcon, origName);
+  $('.hs-app__label', el.hsOriginal).textContent = origName;
+
+  paintIcon($('.app-icon', el.hsNew), state.iconUrl || origIcon, newName);
+  $('.hs-app__label', el.hsNew).textContent = newName;
+
+  el.hsOriginal.hidden = !sideBySide;
+  el.installMode.textContent = sideBySide ? 'Side-by-side' : 'Replaces original';
+  el.installMode.className = sideBySide ? 'tag tag--ok' : 'tag tag--warn';
+  el.previewCaption.textContent = sideBySide
+    ? 'New bundle ID — the patched copy sits next to the original.'
+    : 'Same bundle ID — installing will update/replace the original app. Change the bundle ID to keep both.';
+}
+
+function bumpNewTile() {
+  // Restart the little "pop" animation when the icon changes.
+  el.hsNew.classList.add('is-bump');
+  void el.hsNew.offsetWidth;
+  el.hsNew.classList.remove('is-bump');
+}
+
+/* -------------------------------------------------------------------------- */
+/* Patching                                                                   */
+/* -------------------------------------------------------------------------- */
+
+let logStart = 0;
+
+function log(message, tone = '') {
+  const last = el.log.lastElementChild;
+  // Collapse repeated progress messages into a single line.
+  if (last && !tone && last.dataset.msg === message && !last.className) return;
+  const li = document.createElement('li');
+  if (tone) li.className = `is-${tone}`;
+  li.dataset.msg = message;
+  const t = document.createElement('time');
+  t.textContent = `+${((performance.now() - logStart) / 1000).toFixed(1)}s`;
+  const s = document.createElement('span');
+  s.textContent = message;
+  li.append(t, s);
+  el.log.appendChild(li);
+  el.log.scrollTop = el.log.scrollHeight;
+}
+
+function setProgress(percent, message) {
+  const p = Math.max(0, Math.min(100, Number.isFinite(percent) ? percent : 0));
+  el.progressBar.style.width = `${p}%`;
+  el.progressPct.textContent = `${Math.round(p)}%`;
+  el.progress.setAttribute('aria-valuenow', String(Math.round(p)));
+  if (message) el.progressStatus.textContent = message;
+}
+
+function setBusy(on) {
+  state.busy = on;
+  el.form.classList.toggle('is-busy', on);
+  el.form.setAttribute('aria-busy', String(on));
+  el.changeIpa.classList.toggle('is-disabled', on);
+  el.ipaInput2.disabled = on;
+  el.patchBtn.disabled = on;
+  el.patchBtnLabel.textContent = on ? 'Building…' : 'Build patched .ipa';
+  const icon = $('.icon', el.patchBtn);
+  let spinner = $('.spinner', el.patchBtn);
+  if (on && !spinner) {
+    spinner = document.createElement('span');
+    spinner.className = 'spinner';
+    el.patchBtn.insertBefore(spinner, el.patchBtnLabel);
+  } else if (!on && spinner) {
+    spinner.remove();
+  }
+  icon.style.display = on ? 'none' : '';
+}
+
+function resetResult() {
+  if (state.resultUrl) URL.revokeObjectURL(state.resultUrl);
+  state.resultUrl = null;
+  state.resultShareFile = null;
+  state.builtSignature = null;
+  el.resultCard.hidden = true;
+  el.progressCard.hidden = true;
+  el.downloadBtn.setAttribute('href', '#');
+  el.summary.replaceChildren();
+}
+
+async function runPatch() {
+  if (!state.meta || !state.file || state.busy) return;
+  hideError();
+  const invalid = renderValidation();
+  if (invalid) {
+    el[invalid].focus();
+    showError('Please fix the highlighted field', hintFor(invalid).textContent);
+    return;
+  }
+
+  const options = collectOptions();
+  const signature = signatureOf(options);
+
+  resetResult();
+  setBusy(true);
+  el.progressCard.hidden = false;
+  el.progress.classList.remove('is-done', 'is-error');
+  el.progressTitle.textContent = 'Patching';
+  el.log.replaceChildren();
+  logStart = performance.now();
+  setProgress(0, 'Reading .ipa…');
+  log(`Reading ${state.file.name} (${formatBytes(state.file.size)})`);
+  el.progressCard.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+
+  try {
+    // Re-read from the File so every build starts from pristine bytes.
+    const data = await state.file.arrayBuffer();
+    const result = await patchIpa(data, options, (percent, message) => {
+      setProgress(percent, message);
+      if (message) log(message);
+    });
+
+    let blob = result && result.blob;
+    if (!(blob instanceof Blob) && result && result.bytes) {
+      blob = new Blob([result.bytes], { type: 'application/octet-stream' });
+    }
+    if (!(blob instanceof Blob)) throw new Error('The engine did not return a patched file.');
+
+    const seconds = ((performance.now() - logStart) / 1000).toFixed(1);
+    setProgress(100, `Done in ${seconds}s`);
+    el.progress.classList.add('is-done');
+    el.progressTitle.textContent = 'Patched';
+    log(`Built ${formatBytes(blob.size)} .ipa`, 'ok');
+
+    state.builtSignature = signature;
+    showResult(blob, result);
+  } catch (err) {
+    console.error(err);
+    const msg = errorMessage(err);
+    el.progress.classList.add('is-error');
+    el.progressTitle.textContent = 'Failed';
+    el.progressStatus.textContent = 'Patching failed — nothing was saved.';
+    log(msg, 'error');
+    showError('Patching failed', msg);
+  } finally {
+    setBusy(false);
+    onFormChange();
+  }
+}
+
+function suggestedName(result) {
+  let name = (result && result.suggestedFilename) || '';
+  if (!name) {
+    const base = (valueOf('appName') || state.meta.appName || 'app').replace(/[^\w.-]+/g, '_');
+    name = `${base}-patched.ipa`;
+  }
+  return /\.ipa$/i.test(name) ? name : `${name}.ipa`;
+}
+
+function showResult(blob, result) {
+  const filename = suggestedName(result);
+  state.resultUrl = URL.createObjectURL(blob);
+  el.downloadBtn.href = state.resultUrl;
+  el.downloadBtn.setAttribute('download', filename);
+  el.resultFile.textContent = `${filename} · ${formatBytes(blob.size)}`;
+  el.resultStale.hidden = true;
+
+  const items = Array.isArray(result && result.summary) && result.summary.length
+    ? result.summary
+    : ['Repackaged without content changes.'];
+  el.summary.replaceChildren(...items.map((line) => {
+    const li = document.createElement('li');
+    li.textContent = String(line);
+    return li;
+  }));
+
+  // Native share sheet (great on iPhone: send straight to Feather/SideStore/etc).
+  state.resultShareFile = null;
+  el.shareBtn.hidden = true;
+  try {
+    if (typeof File === 'function' && navigator.canShare) {
+      const shareFile = new File([blob], filename, { type: 'application/octet-stream' });
+      if (navigator.canShare({ files: [shareFile] })) {
+        state.resultShareFile = shareFile;
+        el.shareBtn.hidden = false;
+      }
+    }
+  } catch { /* sharing unsupported */ }
+
+  el.resultCard.hidden = false;
+  requestAnimationFrame(() => {
+    el.resultCard.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    el.resultCard.focus({ preventScroll: true });
+  });
+}
+
+async function shareResult() {
+  if (!state.resultShareFile) return;
+  try {
+    await navigator.share({ files: [state.resultShareFile], title: state.resultShareFile.name });
+  } catch (err) {
+    if (err && err.name === 'AbortError') return;
+    showError('Sharing failed', `${errorMessage(err)} Use “Download patched .ipa” instead.`);
+  }
+}
+
+/* -------------------------------------------------------------------------- */
+/* Drag & drop (whole window)                                                 */
+/* -------------------------------------------------------------------------- */
+
+let dragDepth = 0;
+
+function hasFiles(e) {
+  return Boolean(e.dataTransfer) && Array.from(e.dataTransfer.types || []).includes('Files');
+}
+
+function setDragging(on) {
+  el.body.classList.toggle('is-dragging', on);
+  el.dropzone.classList.toggle('is-over', on);
+  if (on) {
+    el.dragOverlayText.textContent = state.meta
+      ? 'Drop an image to use as the icon, or another .ipa to switch apps'
+      : 'Drop your .ipa to load it';
+  }
+}
+
+function handleDroppedFiles(files) {
+  const file = files && files[0];
+  if (!file || state.busy) return;
+  if (isProbablyImage(file) && state.meta) setIcon(file);
+  else loadIpa(file);
+}
+
+function initDragAndDrop() {
+  window.addEventListener('dragenter', (e) => {
+    if (!hasFiles(e)) return;
+    e.preventDefault();
+    dragDepth++;
+    setDragging(true);
+  });
+  window.addEventListener('dragover', (e) => {
+    if (!hasFiles(e)) return;
+    e.preventDefault();
+    e.dataTransfer.dropEffect = state.busy ? 'none' : 'copy';
+  });
+  window.addEventListener('dragleave', (e) => {
+    if (!hasFiles(e)) return;
+    dragDepth = Math.max(0, dragDepth - 1);
+    if (dragDepth === 0) setDragging(false);
+  });
+  window.addEventListener('drop', (e) => {
+    if (!hasFiles(e)) return;
+    e.preventDefault();
+    dragDepth = 0;
+    setDragging(false);
+    handleDroppedFiles(e.dataTransfer.files);
+  });
+}
+
+/* -------------------------------------------------------------------------- */
+/* Wiring                                                                     */
+/* -------------------------------------------------------------------------- */
+
+function init() {
+  // iOS Safari greys out .ipa files when `accept` lists extensions without a
+  // registered UTI, so let the user pick anything and validate ourselves.
+  if (isIOS()) {
+    el.ipaInput.removeAttribute('accept');
+    el.ipaInput2.removeAttribute('accept');
+  }
+
+  el.ipaInput.addEventListener('change', () => loadIpa(el.ipaInput.files[0]));
+  el.ipaInput2.addEventListener('change', () => loadIpa(el.ipaInput2.files[0]));
+  el.errorClose.addEventListener('click', hideError);
+
+  for (const key of TEXT_FIELDS) {
+    el[key].addEventListener('input', onFormChange);
+    el[key].addEventListener('blur', () => {
+      // Normalise whitespace on blur; keep typing smooth while focused.
+      const trimmed = el[key].value.trim();
+      if (trimmed !== el[key].value) {
+        el[key].value = trimmed;
+        onFormChange();
+      }
+    });
+  }
+
+  el.form.addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-reset]');
+    if (!btn) return;
+    const key = btn.dataset.reset;
+    el[key].value = originalOf(key);
+    onFormChange();
+    el[key].focus();
+  });
+
+  // Enter moves to the next text field instead of kicking off a build.
+  el.form.addEventListener('keydown', (e) => {
+    if (e.key !== 'Enter' || e.isComposing || !(e.target instanceof HTMLInputElement)) return;
+    if (e.target.type !== 'text') return;
+    e.preventDefault();
+    const idx = TEXT_FIELDS.findIndex((k) => el[k] === e.target);
+    const nextKey = TEXT_FIELDS[idx + 1];
+    if (nextKey) el[nextKey].focus();
+    else e.target.blur();
+  });
+
+  el.form.addEventListener('submit', (e) => {
+    e.preventDefault();
+    runPatch();
+  });
+
+  for (const opt of [el.optStripExt, el.optFiles, el.optDevices, el.optCodesig]) {
+    opt.addEventListener('change', onFormChange);
+  }
+
+  el.bundleSuffix.addEventListener('click', applySuffix);
+  el.bundleRandom.addEventListener('click', applyRandom);
+
+  el.iconInput.addEventListener('change', () => setIcon(el.iconInput.files[0]));
+  el.iconRemove.addEventListener('click', () => clearIcon());
+
+  el.downloadBtn.addEventListener('click', (e) => {
+    if (!state.resultUrl) e.preventDefault();
+  });
+  el.shareBtn.addEventListener('click', shareResult);
+
+  initDragAndDrop();
+
+  window.addEventListener('unhandledrejection', (e) => {
+    console.error(e.reason);
+    showError('Unexpected error', errorMessage(e.reason));
+  });
+}
+
+init();
+window.__iosCloakBooted = true;

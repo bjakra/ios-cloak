@@ -1,0 +1,12 @@
+{
+  "name": "ios-cloak-web-tests",
+  "private": true,
+  "type": "module",
+  "description": "Offline Node.js tests for the iOS Cloak web IPA engine (web/js). No dependencies required.",
+  "scripts": {
+    "test": "node --test"
+  },
+  "engines": {
+    "node": ">=22.12"
+  }
+}

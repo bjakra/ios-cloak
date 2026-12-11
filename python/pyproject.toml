@@ -1,0 +1,28 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ios-cloak"
+version = "1.0.0"
+description = "Edit iOS .ipa files: app name, bundle identifier, app icon and common Info.plist tweaks."
+requires-python = ">=3.10"
+dependencies = [
+    "Pillow>=10.0",
+    "customtkinter>=5.2",
+]
+keywords = ["ios", "ipa", "sideload", "bundle-identifier", "plist"]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Operating System :: OS Independent",
+    "Environment :: Console",
+]
+
+[project.optional-dependencies]
+test = ["pytest>=7"]
+
+[project.scripts]
+ios-cloak = "ios_cloak.cli:main"
+
+[tool.setuptools]
+packages = ["ios_cloak"]
