@@ -75,6 +75,9 @@ EXCLUDED_PY_MODULES = [
     "pytest", "_pytest", "IPython", "matplotlib", "numpy",
 ]
 
+# NOTE: Qt6Svg, Qt6DBus, Qt6Network and the imageformats/iconengines plugins
+# are deliberately absent from these drop lists (Kvantum needs Qt6Svg).
+#
 # Qt shared libraries / plugins that only serve the excluded modules but can
 # still be dragged in through plugin dependencies (e.g. the virtual-keyboard
 # input context pulls in QtQuick + QtQml).
@@ -106,12 +109,29 @@ _GTK_STACK_DROP = re.compile(
     r"tinysparql-3\.0|json-glib-1\.0|cloudproviders|seccomp|rsvg-2)\.so"
 )
 
+# Libraries that must come from the host system, following the standard
+# AppImage excludelist (https://github.com/AppImageCommunity/pkg2appimage
+# /blob/master/excludelist). Linux only.
+#
+# libfontconfig must match the host's /etc/fonts/conf.d/: a bundled copy from
+# the Ubuntu 22.04 build runner warns on newer distros (e.g. Fedora:
+# "invalid attribute 'xsi:nil'" in 48-guessfamily.conf) and can miss fonts.
+# Its dependencies go with it (libxml2 is the XML parser Fedora builds of
+# fontconfig use instead of expat): if libfreetype/libharfbuzz/libexpat stayed
+# bundled, PyInstaller's search path would make the host's newer fontconfig
+# bind to the build runner's older copies (mixed font stack, possible
+# "symbol lookup error"). Bundled consumers only need long-stable API
+# (Fc*, FT_*, XML_*), which the packaging checks verify against Ubuntu 22.04.
+_HOST_LIB_DROP = re.compile(r"^lib(fontconfig|freetype|harfbuzz|expat|xml2)\.so(\.\d+)*$")
+
 
 def _keep(dest: str) -> bool:
     """Whether a collected file (by its destination path) stays in the bundle."""
     norm = dest.replace("\\", "/")
-    if sys.platform.startswith("linux") and _GTK_STACK_DROP.match(norm.rsplit("/", 1)[-1]):
-        return False
+    if sys.platform.startswith("linux"):
+        basename = norm.rsplit("/", 1)[-1]
+        if _GTK_STACK_DROP.match(basename) or _HOST_LIB_DROP.match(basename):
+            return False
     if not re.search(r"PySide6/|Qt6", norm):
         return True  # not Qt: Python, Pillow, ios_cloak, system libs
     parts = norm.split("/")
@@ -167,6 +187,11 @@ hiddenimports = [
     "PySide6.QtCore",
     "PySide6.QtGui",
     "PySide6.QtWidgets",
+    # Kept explicitly: the Kvantum style plugin that build_linux_appimage.sh adds
+    # to plugins/styles/ links libQt6Svg.so.6 to render SVG themes, and the
+    # imageformats/libqsvg + iconengines/libqsvgicon plugins draw SVG icons.
+    # Importing QtSvg makes PyInstaller collect the library and both plugins.
+    "PySide6.QtSvg",
 ]
 extra_binaries = []
 extra_datas = []

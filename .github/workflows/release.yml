@@ -64,7 +64,7 @@ jobs:
               tag="v0.0.0-build.${RUN_NUMBER}"
             fi
           fi
-          if ! printf '%s' "$tag" | grep -Eq '^[A-Za-z0-9][A-Za-z0-9._+-]*$' \
+          if ! grep -Eq '^[A-Za-z0-9][A-Za-z0-9._+-]*$' <<< "$tag" \
               || ! git check-ref-format "refs/tags/$tag"; then
             echo "::error::Invalid release tag '$tag' (use e.g. v1.2.3 or v1.2.3-beta.1)"
             exit 1
@@ -132,6 +132,7 @@ jobs:
             libxcb-randr0 libxcb-render-util0 libxcb-shape0 libxcb-xinerama0 \
             libxcb-xkb1 libxkbcommon-x11-0 libxkbcommon0 libegl1 libgl1 \
             libfontconfig1 libdbus-1-3 \
+            build-essential binutils libx11-dev \
             desktop-file-utils xvfb xauth
 
       - name: Install appimagetool
@@ -140,25 +141,57 @@ jobs:
             https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
           sudo install -m 0755 /tmp/appimagetool /usr/local/bin/appimagetool
 
+      - name: Resolve bundled Qt version
+        id: qt
+        run: |
+          python -m pip install -r python/requirements.txt
+          qt_version=$(python -c 'from PySide6.QtCore import qVersion; print(qVersion())')
+          echo "version=$qt_version" >> "$GITHUB_OUTPUT"
+
+      - name: Cache matching Qt SDK
+        uses: actions/cache@v4
+        with:
+          path: build/linux/qt-sdk/${{ steps.qt.outputs.version }}
+          key: qt-sdk-v1-ubuntu-22.04-${{ runner.arch }}-${{ steps.qt.outputs.version }}
+
       - name: Build AppImage
         env:
           PYTHON: python
+          USE_VENV: "0"
           APPIMAGETOOL: /usr/local/bin/appimagetool
           VERSION: ${{ needs.meta.outputs.tag }}
         run: bash packaging/build_linux_appimage.sh
 
-      - name: Smoke test (GUI must still be running after 15s)
+      - name: Smoke test with the default and Kvantum styles
         run: |
-          set +e
-          APPIMAGE_EXTRACT_AND_RUN=1 xvfb-run -a \
-            timeout --kill-after=5 15 ./dist/iOS-Cloak-linux-x86_64.AppImage
-          code=$?
-          set -e
-          if [ "$code" -ne 124 ]; then
-            echo "::error::AppImage exited early with code $code"
+          config_dir=$(mktemp -d)
+          trap 'rm -rf "$config_dir"' EXIT
+          export XDG_CONFIG_HOME="$config_dir"
+          export APPIMAGE_EXTRACT_AND_RUN=1 QT_QPA_PLATFORM=xcb QT_DEBUG_PLUGINS=1
+          unset QT_QPA_PLATFORMTHEME QT_STYLE_OVERRIDE
+
+          smoke_test() {
+            local log_file="$1" code=0
+            xvfb-run -a timeout --kill-after=5 15 ./dist/iOS-Cloak-linux-x86_64.AppImage \
+              > "$log_file" 2>&1 || code=$?
+            if [ "$code" -ne 124 ] || grep -Eq 'Cannot load library|undefined symbol|symbol lookup error|GLIBC(X{2})?_[^ ]+.*not found' "$log_file"; then
+              cat "$log_file"
+              echo "::error::AppImage smoke test failed (exit code $code)"
+              exit 1
+            fi
+          }
+
+          smoke_test "$config_dir/default.log"
+          mkdir "$config_dir/qt6ct"
+          printf '[Appearance]\nstyle=kvantum\n' > "$config_dir/qt6ct/qt6ct.conf"
+          export QT_QPA_PLATFORMTHEME=qt6ct
+          smoke_test "$config_dir/kvantum.log"
+          loaded='qt\.core\.library: ".*_internal/PySide6/Qt/plugins/styles/libkvantum\.so" loaded library'
+          if grep -Eq "$loaded" "$config_dir/default.log" || ! grep -Eq "$loaded" "$config_dir/kvantum.log"; then
+            cat "$config_dir/default.log" "$config_dir/kvantum.log"
+            echo "::error::Unexpected Kvantum plugin load state"
             exit 1
           fi
-          echo "AppImage started and stayed up until the timeout."
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4

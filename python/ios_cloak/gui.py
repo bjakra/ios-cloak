@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import re
 import sys
 from contextlib import suppress
@@ -14,7 +15,9 @@ from threading import Event
 from typing import Callable
 
 from PIL import Image, ImageChops, ImageDraw, ImageOps
-from PySide6.QtCore import QObject, QPointF, QRectF, QRunnable, QSignalBlocker, QSize, Qt, QThreadPool, Signal, Slot
+from PySide6.QtCore import (
+    QEvent, QObject, QPointF, QRectF, QRunnable, QSettings, QSignalBlocker, QSize, Qt, QThreadPool, Signal, Slot,
+)
 from PySide6.QtGui import (
     QCloseEvent, QColor, QIcon, QImage, QKeySequence, QMouseEvent, QPainter,
     QPainterPath, QPalette, QPen, QPixmap, QShortcut,
@@ -23,7 +26,7 @@ from PySide6.QtWidgets import (
     QApplication, QCheckBox, QColorDialog, QComboBox, QDialog, QDialogButtonBox, QFileDialog, QFormLayout,
     QGroupBox, QHBoxLayout, QLabel, QLineEdit, QListWidget, QListWidgetItem, QMainWindow,
     QMessageBox, QPlainTextEdit, QProgressBar, QPushButton, QScrollArea, QSlider,
-    QStyle, QVBoxLayout, QWidget,
+    QSizePolicy, QStyle, QStyleFactory, QVBoxLayout, QWidget,
 )
 
 from ios_cloak.appstore import AppStoreApp, search_app_store, download_artwork
@@ -162,6 +165,13 @@ def _text(value: str = "", *, wrap: bool = False) -> QLabel:
     return label
 
 
+def _mix_color(background: QColor, foreground: QColor, amount: float) -> QColor:
+    return QColor(*(
+        round(base + (accent - base) * amount)
+        for base, accent in zip(background.getRgb()[:3], foreground.getRgb()[:3])
+    ))
+
+
 class IconPreview(QWidget):
     def __init__(self) -> None:
         super().__init__()
@@ -174,14 +184,21 @@ class IconPreview(QWidget):
 
     def paintEvent(self, _event) -> None:
         painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         rect = QRectF(self.rect()).adjusted(1, 1, -1, -1)
-        if self._image.isNull():
-            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-            painter.fillPath(_squircle(rect), self.palette().brush(QPalette.ColorRole.Button))
-            painter.setPen(self.palette().color(QPalette.ColorRole.ButtonText))
+        shape = _squircle(rect)
+        palette = self.palette()
+        background = palette.color(QPalette.ColorRole.Window)
+        foreground = palette.color(QPalette.ColorRole.WindowText)
+        empty = self._image.isNull()
+        if empty:
+            painter.fillPath(shape, _mix_color(background, foreground, 0.08))
+            painter.setPen(foreground)
             painter.drawText(rect, Qt.AlignmentFlag.AlignCenter, "No icon")
         else:
             _paint_icon(painter, rect, self._image)
+        painter.setPen(QPen(_mix_color(background, foreground, 0.44 if empty else 0.32), 1.5))
+        painter.drawPath(shape)
 
 
 class _JobSignals(QObject):
@@ -789,21 +806,45 @@ class IconEditorDialog(QDialog):
             self.canvas.set_background(color.name())
 
 
-def _apply_theme(theme: str) -> None:
-    app = QApplication.instance()
-    app.setPalette(QPalette())
+def _configured_system_style() -> str:
+    if not sys.platform.startswith("linux"):
+        return ""
+    override = os.environ.get("QT_STYLE_OVERRIDE", "").strip()
+    if override:
+        return override
+    platform_theme = os.environ.get("QT_QPA_PLATFORMTHEME", "").partition(":")[0].strip().casefold()
+    if platform_theme and platform_theme != "qt6ct":
+        return ""
+    config_dir = Path(os.environ.get("XDG_CONFIG_HOME", ""))
+    if not config_dir.is_absolute():
+        config_dir = Path.home() / ".config"
+    settings = QSettings(str(config_dir / "qt6ct" / "qt6ct.conf"), QSettings.Format.IniFormat)
+    style = settings.value("Appearance/style")
+    return style.strip() if isinstance(style, str) else ""
+
+
+def _apply_theme(app: QApplication, theme: str, previous: str, native_style: str) -> None:
     hints = app.styleHints()
     schemes = {"System": Qt.ColorScheme.Unknown, "Light": Qt.ColorScheme.Light, "Dark": Qt.ColorScheme.Dark}
-    if hasattr(hints, "setColorScheme"):
-        hints.setColorScheme(schemes[theme])
     if theme == "System":
+        if previous != "System":
+            # Clear the override while Fusion is still active so the restored style can polish its own palette.
+            app.setPalette(QPalette())
+            if hasattr(hints, "setColorScheme"):
+                hints.setColorScheme(schemes[theme])
+        available = {name.casefold(): name for name in QStyleFactory.keys()}
+        configured = _configured_system_style().casefold()
+        for key in (available.get(configured), available.get(native_style.casefold())):
+            if key and (app.style().name().casefold() == key.casefold() or app.setStyle(key) is not None):
+                break
         return
 
-    # Some platforms expose a single system palette regardless of the override.
-    palette = app.palette()
+    if app.style().name().casefold() != "fusion":
+        app.setStyle("Fusion")
+    if hasattr(hints, "setColorScheme"):
+        hints.setColorScheme(schemes[theme])
+    palette = app.style().standardPalette()
     dark = theme == "Dark"
-    if (palette.color(QPalette.ColorRole.Window).lightness() < 128) == dark:
-        return
     roles = QPalette.ColorRole
     colors = {
         roles.Window: ("#f2f3f5", "#24262a"),
@@ -832,14 +873,17 @@ class IpaEditor(QMainWindow):
     def __init__(self) -> None:
         super().__init__()
         self.setWindowTitle("iOS Cloak")
-        self.resize(960, 760)
-        self.setMinimumSize(720, 520)
+        self.resize(1040, 840)
+        self.setMinimumSize(880, 640)
         self._jobs = _Jobs(self)
         self._busy = False
         self._ipa_path: Path | None = None
         self._metadata: IpaMetadata | None = None
         self._icon_path: Path | None = None
         self._icon_temp: TemporaryDirectory | None = None
+        self._native_style = QApplication.style().name()
+        self._theme = "System"
+        self._set_theme("System")
 
         root = QWidget()
         self.setCentralWidget(root)
@@ -857,7 +901,7 @@ class IpaEditor(QMainWindow):
         heading.addStretch()
         theme = QComboBox()
         theme.addItems(("System", "Light", "Dark"))
-        theme.currentTextChanged.connect(_apply_theme)
+        theme.currentTextChanged.connect(self._set_theme)
         theme_label = _text("Theme")
         theme_label.setBuddy(theme)
         heading.addWidget(theme_label)
@@ -868,11 +912,15 @@ class IpaEditor(QMainWindow):
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(QScrollArea.Shape.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         columns = QWidget()
         workspace = QHBoxLayout(columns)
-        workspace.setContentsMargins(0, 0, 0, 0)
+        workspace.setContentsMargins(0, 0, 14, 0)
+        workspace.setSpacing(12)
         left = QVBoxLayout()
         right = QVBoxLayout()
+        left.setSpacing(8)
+        right.setSpacing(8)
         workspace.addLayout(left, 1)
         workspace.addLayout(right, 1)
         self._build_source(left)
@@ -885,19 +933,54 @@ class IpaEditor(QMainWindow):
         layout.addWidget(scroll, 1)
         self._build_footer(layout)
         self._refresh_presets()
+        self._sync_checkbox_theme()
+
+    def changeEvent(self, event: QEvent) -> None:
+        super().changeEvent(event)
+        if event.type() == QEvent.Type.PaletteChange:
+            self._sync_checkbox_theme()
+
+    def _set_theme(self, theme: str) -> None:
+        previous, self._theme = self._theme, theme
+        if self.styleSheet():
+            self.setStyleSheet("")
+        _apply_theme(QApplication.instance(), theme, previous, self._native_style)
+        self._sync_checkbox_theme()
+
+    def _sync_checkbox_theme(self) -> None:
+        palette = self.palette()
+        background = palette.color(QPalette.ColorRole.Window)
+        stylesheet = ""
+        if getattr(self, "_theme", "System") == "Dark" and background.lightness() < 128:
+            foreground = palette.color(QPalette.ColorGroup.Active, QPalette.ColorRole.WindowText)
+            border = _mix_color(background, foreground, 0.56).name()
+            disabled_border = _mix_color(background, foreground, 0.40).name()
+            fill = palette.color(QPalette.ColorRole.Base).name()
+            stylesheet = f"""
+                QCheckBox::indicator:unchecked {{
+                    border: 1px solid {border};
+                    border-radius: 2px;
+                    background-color: {fill};
+                }}
+                QCheckBox::indicator:unchecked:disabled {{
+                    border-color: {disabled_border};
+                }}
+            """
+        if self.styleSheet() != stylesheet:
+            self.setStyleSheet(stylesheet)
 
     def _build_presets(self, parent: QVBoxLayout) -> None:
         group = QGroupBox("Presets")
-        row = QHBoxLayout(group)
+        layout = QVBoxLayout(group)
+        layout.setSpacing(6)
+        actions = QHBoxLayout()
         self.preset_combo = QComboBox()
         self.preset_combo.setAccessibleName("Saved preset")
         self.preset_combo.setMinimumContentsLength(12)
         self.preset_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         self.preset_combo.addItem("No preset")
         self.preset_combo.currentIndexChanged.connect(self._select_preset)
-        row.addWidget(self.preset_combo, 1)
-        self.auto_apply_preset = QCheckBox("Auto-apply to new IPAs")
-        row.addWidget(self.auto_apply_preset)
+        actions.addWidget(self.preset_combo, 1)
         self.save_preset_button = _button("Save Preset…", self._save_preset)
         self.import_preset_button = _button("Import…", self._import_preset)
         self.export_preset_button = _button("Export…", self._export_preset)
@@ -905,8 +988,27 @@ class IpaEditor(QMainWindow):
         for button in (
             self.save_preset_button, self.import_preset_button, self.export_preset_button, self.delete_preset_button,
         ):
-            row.addWidget(button)
+            actions.addWidget(button)
+        layout.addLayout(actions)
+        auto_row = QHBoxLayout()
+        auto_row.setSpacing(12)
+        self.auto_apply_preset = QCheckBox("Auto-apply active preset to newly loaded IPAs")
+        self.auto_apply_preset.toggled.connect(self._sync_preset_status)
+        auto_row.addWidget(self.auto_apply_preset)
+        self.preset_status = _text(wrap=True)
+        self.preset_status.setForegroundRole(QPalette.ColorRole.PlaceholderText)
+        auto_row.addWidget(self.preset_status, 1)
+        layout.addLayout(auto_row)
         parent.addWidget(group)
+
+    def _sync_preset_status(self) -> None:
+        if self.preset_combo.currentIndex() <= 0:
+            message = "No active preset"
+        elif self.auto_apply_preset.isChecked():
+            message = "Ready for the next IPA"
+        else:
+            message = "Applies on selection"
+        self.preset_status.setText(message)
 
     def _build_source(self, parent: QVBoxLayout) -> None:
         group = QGroupBox("Input IPA")
@@ -923,6 +1025,7 @@ class IpaEditor(QMainWindow):
         current = QHBoxLayout()
         self.current_preview = IconPreview()
         self.input_name = _text("No IPA selected", wrap=True)
+        self.input_name.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         self.input_name.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         current.addWidget(self.current_preview)
         current.addWidget(self.input_name, 1)
@@ -944,6 +1047,7 @@ class IpaEditor(QMainWindow):
         self.metadata_labels: dict[str, QLabel] = {}
         for key, name in METADATA_FIELDS:
             label = _text("—", wrap=True)
+            label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
             label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
             self.metadata_labels[key] = label
             details.addRow(name, label)
@@ -962,23 +1066,35 @@ class IpaEditor(QMainWindow):
     def _build_identity(self, parent: QVBoxLayout) -> None:
         box = QGroupBox("App identity")
         form = QFormLayout(box)
+        form.setContentsMargins(12, 8, 12, 10)
+        form.setVerticalSpacing(5)
+        form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
         self.fields: dict[str, QLineEdit] = {}
         for key, label in EDIT_FIELDS:
             entry = QLineEdit()
             entry.setPlaceholderText("Keep current")
+            entry.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
             self.fields[key] = entry
-            form.addRow(label, entry)
             if key == "bundle_id":
                 self.clone = _button("+ Clone Suffix", self._add_clone_suffix)
-                form.addRow("", self.clone)
+                bundle_row = QHBoxLayout()
+                bundle_row.setSpacing(6)
+                bundle_row.addWidget(entry, 1)
+                bundle_row.addWidget(self.clone)
+                form.addRow(label, bundle_row)
+            else:
+                form.addRow(label, entry)
         parent.addWidget(box)
 
     def _build_icon_picker(self, parent: QVBoxLayout) -> None:
         box = QGroupBox("Replacement icon")
         layout = QVBoxLayout(box)
+        layout.setContentsMargins(12, 8, 12, 10)
+        layout.setSpacing(5)
         row = QHBoxLayout()
         self.replacement_preview = IconPreview()
         self.icon_name = _text("No replacement icon", wrap=True)
+        self.icon_name.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         row.addWidget(self.replacement_preview)
         row.addWidget(self.icon_name, 1)
         layout.addLayout(row)
@@ -995,6 +1111,8 @@ class IpaEditor(QMainWindow):
     def _build_options(self, parent: QVBoxLayout) -> None:
         box = QGroupBox("iOS options")
         layout = QVBoxLayout(box)
+        layout.setContentsMargins(12, 8, 12, 10)
+        layout.setSpacing(4)
         defaults = PatchOptions()
         self.options: dict[str, QCheckBox] = {}
         for key, label in IOS_OPTIONS:
@@ -1026,6 +1144,7 @@ class IpaEditor(QMainWindow):
             widget.setEnabled(not self._busy)
         for widget in (self.export_preset_button, self.delete_preset_button):
             widget.setEnabled(not self._busy and self.preset_combo.currentIndex() > 0)
+        self._sync_preset_status()
         for widget in (
             self.choose_template, self.search_store, self.clone, self.choose_icon, self.patch,
             *self.fields.values(), *self.options.values(),
