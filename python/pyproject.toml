@@ -9,6 +9,7 @@ description = "Edit iOS .ipa files: app name, bundle identifier, app icon and co
 requires-python = ">=3.10"
 dependencies = [
     "Pillow>=10.0",
+    "pillow-heif>=0.18",
     "PySide6>=6.7",
 ]
 keywords = ["ios", "ipa", "sideload", "bundle-identifier", "plist", "app-store"]
@@ -19,6 +20,7 @@ classifiers = [
 ]
 
 [project.optional-dependencies]
+jxl = ["pillow-jxl-plugin>=1.2"]
 test = ["pytest>=7"]
 
 [project.scripts]

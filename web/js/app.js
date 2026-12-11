@@ -6,6 +6,7 @@
  */
 import { inspectIpa, patchIpa } from './ipa-patcher.js';
 import { openIconEditor } from './icon-editor.js';
+import { decodeImageToPngFile } from './image-decode.js';
 import { searchAppStore, fetchAppStoreIcon } from './appstore.js';
 import {
   createPreset,
@@ -192,6 +193,9 @@ const state = {
   iconDims: null,      // { w, h }
   template: null,      // { meta, fileName, iconOk } for the "Copy from another .ipa" dialog
   editingIcon: false,
+  iconReqId: 0,        // bumps on every setIcon()/clearIcon() so stale decodes are dropped
+  decodingIcon: false, // fallback decoder (./image-decode.js) running
+  iconStatusBackup: null,
   applyingTemplate: false,
   search: { query: '', country: 'US', results: [], reqId: 0, loading: false },
   presets: { saved: [], unsaved: [], activeId: null, autoApply: false, saving: false, lastSaved: null },
@@ -282,7 +286,15 @@ function randomToken(len = 6) {
 
 function isProbablyImage(file) {
   return (file.type && file.type.startsWith('image/')) ||
-    /\.(png|jpe?g|webp|gif|heic|heif|bmp|avif|tiff?)$/i.test(file.name || '');
+    /\.(png|jpe?g|webp|gif|heic|heif|bmp|avif|tiff?|jxl|svg|ico)$/i.test(file.name || '');
+}
+
+/** Short format label for a file, e.g. "PNG", "JXL", "SVG". */
+function imageKind(file) {
+  const fromType = (file.type || '').replace(/^image\//, '').replace(/\+xml$/, '').replace(/^x-/, '');
+  const fromExt = ((file.name || '').match(/\.([a-z0-9]+)$/i) || [])[1] || '';
+  const kind = (fromType || fromExt || 'image').toUpperCase();
+  return kind === 'JPEG' ? 'JPG' : kind;
 }
 
 function isIOS() {
@@ -744,7 +756,7 @@ function onFormChange() {
   renderChanges(options);
   updatePreview();
   updateIconActions();
-  el.patchBtn.disabled = state.busy || Boolean(invalid);
+  el.patchBtn.disabled = state.busy || state.decodingIcon || Boolean(invalid);
 
   if (!el.resultCard.hidden) {
     el.resultStale.hidden = signatureOf(options) === state.builtSignature;
@@ -789,6 +801,88 @@ function setBundleId(value) {
 /* Custom icon                                                                */
 /* -------------------------------------------------------------------------- */
 
+/**
+ * Decode an icon image. Tries the browser's native decoder first (zero overhead
+ * for PNG/JPG/WebP/AVIF/SVG/ICO…); only if that fails is the lazy fallback in
+ * ./image-decode.js used, which hands back a standard PNG File.
+ * @returns {Promise<{ file: File, url: string, dims: {w:number,h:number}, convertedFrom: string|null } | null>}
+ *   null when a newer setIcon()/clearIcon() call superseded this one.
+ */
+async function decodeIcon(file, reqId) {
+  let url = URL.createObjectURL(file);
+  try {
+    const dims = await loadImage(url);
+    if (dims.w > 0 && dims.h > 0) return { file, url, dims, convertedFrom: null };
+    // Decoded but 0×0: an SVG with only a viewBox has no intrinsic size and
+    // can't be rasterised, and the fallback decoder doesn't handle SVG either.
+    if (/svg/i.test(`${file.type} ${file.name}`)) {
+      URL.revokeObjectURL(url);
+      throw new UserError('This SVG has no size',
+        `“${file.name}” only has a viewBox, so it can’t be turned into an icon. Add width="1024" height="1024" to its <svg> tag or export it as PNG.`);
+    }
+  } catch (err) {
+    if (err instanceof UserError) throw err;
+    /* otherwise fall through to the fallback decoder */
+  }
+  URL.revokeObjectURL(url);
+  url = null;
+  if (reqId !== state.iconReqId) return null;
+
+  setIconDecoding(true);
+  try {
+    const decoded = await decodeImageToPngFile(file);
+    if (reqId !== state.iconReqId) return null;
+    if (!(decoded instanceof Blob) || decoded.size === 0) throw new Error('The decoder returned no image.');
+    const baseName = (file.name || 'icon').replace(/\.[^.]+$/, '') || 'icon';
+    const png = decoded instanceof File && decoded.type === 'image/png'
+      ? decoded
+      : new File([decoded], `${baseName}.png`, { type: 'image/png', lastModified: Date.now() });
+    url = URL.createObjectURL(png);
+    const dims = await loadImage(url);
+    if (reqId !== state.iconReqId) {
+      URL.revokeObjectURL(url);
+      return null;
+    }
+    return { file: png, url, dims, convertedFrom: imageKind(file) };
+  } catch (err) {
+    if (url) URL.revokeObjectURL(url);
+    throw err;
+  } finally {
+    if (reqId === state.iconReqId) setIconDecoding(false);
+  }
+}
+
+/** Show/hide the brief "Decoding image…" state in the App icon card. */
+function setIconDecoding(on) {
+  state.decodingIcon = on;
+  el.iconPicker.setAttribute('aria-busy', String(on));
+  // Keep the oldest backup if a newer pick interrupts a decode, so a failure
+  // restores the status of the icon that is actually still in use.
+  if (on && !state.iconStatusBackup) {
+    state.iconStatusBackup = {
+      status: el.iconStatus.textContent,
+      warn: el.iconStatus.classList.contains('is-warn'),
+      info: el.iconInfo.innerHTML,
+    };
+  }
+  if (on) {
+    el.iconStatus.textContent = 'Decoding image…';
+    el.iconStatus.classList.remove('is-warn');
+    el.iconInfo.textContent = 'This format isn’t supported natively by your browser, so it’s being converted to PNG on this device.';
+  }
+  updateIconActions();
+  onFormChange();
+}
+
+function restoreIconStatus() {
+  const b = state.iconStatusBackup;
+  if (!b) return;
+  el.iconStatus.textContent = b.status;
+  el.iconStatus.classList.toggle('is-warn', b.warn);
+  el.iconInfo.innerHTML = b.info;
+  state.iconStatusBackup = null;
+}
+
 async function setIcon(file) {
   if (!file) return;
   if (!state.meta) {
@@ -796,24 +890,46 @@ async function setIcon(file) {
     return;
   }
   if (!isProbablyImage(file)) {
-    showError('Unsupported icon file', `“${file.name}” doesn’t look like an image. Use a PNG or JPG.`);
+    showError('Unsupported icon file', `“${file.name}” doesn’t look like an image. Use a PNG, JPG or another image format.`);
+    el.iconInput.value = '';
     return;
   }
-  const url = URL.createObjectURL(file);
-  let dims;
+  const reqId = ++state.iconReqId;
+  if (state.decodingIcon) {
+    // A previous pick is still decoding; it's now stale, so drop its busy state.
+    state.decodingIcon = false;
+    el.iconPicker.setAttribute('aria-busy', 'false');
+  }
+  let decoded;
   try {
-    dims = await loadImage(url);
-  } catch {
-    URL.revokeObjectURL(url);
-    showError('Couldn’t read that image',
-      `Your browser can’t decode “${file.name}”. Convert it to PNG or JPG and try again.`);
+    decoded = await decodeIcon(file, reqId);
+  } catch (err) {
+    if (reqId !== state.iconReqId) return;
+    restoreIconStatus();
+    if (err instanceof UserError) {
+      showError(err.title, err.message);
+    } else if (err && err.name === 'ImageDecodeError') {
+      // image-decode.js messages are already user-facing.
+      showError('Couldn’t read that image', `“${file.name}”: ${err.message}`);
+    } else {
+      console.error(err);
+      const detail = err && err.message ? ` (${err.message})` : '';
+      showError('Couldn’t read that image',
+        `“${file.name}” couldn’t be decoded${detail}. Convert it to PNG or JPG and try again.`);
+    }
     return;
   } finally {
     el.iconInput.value = '';
   }
+  if (!decoded) return; // superseded by a newer icon choice or clearIcon()
+  state.iconStatusBackup = null;
+
+  const { file: iconFile, url, dims, convertedFrom } = decoded;
   hideError();
   if (state.iconUrl) URL.revokeObjectURL(state.iconUrl);
-  state.iconFile = file;
+  // From here on the preview, photo editor, presets and patchIpa() all see this
+  // File — a standard PNG when the fallback decoder was needed.
+  state.iconFile = iconFile;
   state.iconUrl = url;
   state.iconDims = dims;
 
@@ -824,13 +940,14 @@ async function setIcon(file) {
   el.iconRemove.hidden = false;
   el.iconChooseLabel.textContent = 'Replace';
 
+  const isVector = !convertedFrom && /svg/i.test(file.type || file.name || '');
   const warnings = [];
   if (dims.w !== dims.h) warnings.push('not square — it will be center-cropped');
-  if (Math.min(dims.w, dims.h) < 1024) warnings.push('below 1024×1024 — it will be upscaled');
+  if (!isVector && Math.min(dims.w, dims.h) < 1024) warnings.push('below 1024×1024 — it will be upscaled');
   el.iconStatus.textContent = file.name || 'Custom icon';
   el.iconStatus.classList.toggle('is-warn', warnings.length > 0);
-  const kind = (file.type || '').replace('image/', '').toUpperCase() || 'Image';
-  const info = `${dims.w}×${dims.h} · ${kind} · ${formatBytes(file.size)}`;
+  const kind = convertedFrom ? `PNG (converted from ${convertedFrom})` : imageKind(iconFile);
+  const info = `${dims.w}×${dims.h} · ${kind} · ${formatBytes(iconFile.size)}`;
   el.iconInfo.textContent = warnings.length
     ? `${info}. Heads-up: ${warnings.join('; ')}.`
     : `${info}. Transparent areas become white; all iPhone & iPad sizes are generated.`;
@@ -840,6 +957,12 @@ async function setIcon(file) {
 }
 
 function clearIcon({ silent = false } = {}) {
+  state.iconReqId++; // cancel any in-flight decode
+  state.iconStatusBackup = null;
+  if (state.decodingIcon) {
+    state.decodingIcon = false;
+    el.iconPicker.setAttribute('aria-busy', 'false');
+  }
   if (state.iconUrl) URL.revokeObjectURL(state.iconUrl);
   state.iconFile = null;
   state.iconUrl = null;
@@ -876,7 +999,7 @@ function editableIconSource() {
 function updateIconActions() {
   const canEdit = Boolean(state.meta) &&
     (Boolean(state.iconFile) || (Boolean(state.meta.iconDataUrl) && state.metaIconOk));
-  el.iconEdit.disabled = !canEdit || state.busy || state.editingIcon;
+  el.iconEdit.disabled = !canEdit || state.busy || state.editingIcon || state.decodingIcon;
   el.iconEdit.title = canEdit
     ? (state.iconFile ? 'Crop, zoom or draw on your custom icon' : 'Start from the app’s current icon')
     : 'Choose an image (or load an .ipa with a readable icon) to edit it';
@@ -1016,7 +1139,7 @@ function resetResult() {
 }
 
 async function runPatch() {
-  if (!state.meta || !state.file || state.busy) return;
+  if (!state.meta || !state.file || state.busy || state.decodingIcon) return;
   hideError();
   const invalid = renderValidation();
   if (invalid) {

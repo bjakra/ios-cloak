@@ -313,7 +313,7 @@
             </header>
             <div class="icon-picker" id="icon-picker">
               <label class="icon-picker__drop" for="icon-input" id="icon-drop">
-                <input class="visually-hidden" type="file" id="icon-input" accept="image/png,image/jpeg,image/webp,image/gif,image/heic,image/heif,image/*">
+                <input class="visually-hidden" type="file" id="icon-input" accept="image/png,image/jpeg,image/webp,image/gif,image/heic,image/heif,image/*,.jxl,.svg,.ico,image/jxl,image/svg+xml,image/x-icon,image/tiff">
                 <span class="app-icon app-icon--xl icon-picker__preview" id="icon-preview">
                   <img src="data:image/gif;base64,R0lGODlhAQABAAAAACH5BAEKAAEALAAAAAABAAEAAAICTAEAOw==" alt="Custom icon preview" id="icon-preview-img" hidden>
                   <span class="icon-picker__empty" id="icon-preview-empty" aria-hidden="true">
@@ -695,7 +695,7 @@
         var text = document.getElementById('error-text');
         if (!banner) return;
         title.textContent = 'The IPA engine failed to load';
-        text.textContent = 'Your browser could not load the app scripts (js/app.js, js/ipa-patcher.js, js/icon-editor.js, js/appstore.js, js/preset.js or the fflate library from cdn.jsdelivr.net). Check your connection, disable content blockers for this page, use an up-to-date browser, then reload.';
+        text.textContent = 'Your browser could not load the app scripts (js/app.js, js/ipa-patcher.js, js/icon-editor.js, js/appstore.js, js/preset.js, js/image-decode.js or the fflate library from cdn.jsdelivr.net). Check your connection, disable content blockers for this page, use an up-to-date browser, then reload.';
         banner.hidden = false;
         var dz = document.getElementById('dropzone');
         if (dz) dz.classList.add('is-disabled');

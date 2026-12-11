@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import re
 import sys
+from contextlib import suppress
 from dataclasses import dataclass, replace
-from functools import partial
+from functools import cache, partial
 from io import BytesIO
 from pathlib import Path
 from tempfile import NamedTemporaryFile, TemporaryDirectory
@@ -26,7 +27,9 @@ from PySide6.QtWidgets import (
 )
 
 from ios_cloak.appstore import AppStoreApp, search_app_store, download_artwork
-from ios_cloak.core import IpaMetadata, PatchOptions, PatchResult, inspect_ipa, patch_ipa
+from ios_cloak.core import (
+    IpaMetadata, PatchOptions, PatchResult, inspect_ipa, patch_ipa, register_optional_image_plugins,
+)
 from ios_cloak.preset import (
     Preset, PresetError, delete_named_preset, icon_file_to_png, list_saved_presets,
     load_preset, new_preset, resolve_bundle_id, save_named_preset, save_preset,
@@ -34,10 +37,12 @@ from ios_cloak.preset import (
 
 
 IPA_FILTER = "iOS app archives (*.ipa *.IPA);;All files (*)"
+ICON_FILTER = (
+    "Images (*.png *.jpg *.jpeg *.webp *.avif *.heic *.heif *.jxl *.tif *.tiff *.bmp *.gif *.ico);;All files (*)"
+)
 PRESET_IMPORT_FILTER = "Cloak presets (*.cloakpreset *.json);;All files (*)"
 PRESET_EXPORT_FILTER = "Cloak presets (*.cloakpreset)"
 COUNTRIES = ("US", "DE", "GB", "FR", "JP", "CA", "AU")
-ICON_FORMATS = ("PNG", "JPEG", "WEBP")
 ICON_SIZE = 1024
 EDITOR_IMAGE_LIMIT = 2048
 UNDO_LIMIT = 12
@@ -66,8 +71,17 @@ Box = tuple[int, int, int, int]
 Point = tuple[int, int]
 
 
+@cache
+def _register_icon_plugins() -> None:
+    register_optional_image_plugins()
+    if ".avif" not in Image.registered_extensions():
+        with suppress(ImportError):
+            import pillow_avif  # noqa: F401 - registers the Pillow opener
+
+
 def _read_icon(source: Path | BytesIO, max_size: int | None = None) -> Image.Image:
-    with Image.open(source, formats=ICON_FORMATS) as image:
+    _register_icon_plugins()
+    with Image.open(source) as image:
         if max_size is not None:
             image.thumbnail((max_size, max_size), Image.Resampling.LANCZOS)
         return ImageOps.exif_transpose(image).convert("RGBA")
@@ -964,7 +978,7 @@ class IpaEditor(QMainWindow):
         layout = QVBoxLayout(box)
         row = QHBoxLayout()
         self.replacement_preview = IconPreview()
-        self.icon_name = _text("PNG, JPG, or WebP", wrap=True)
+        self.icon_name = _text("No replacement icon", wrap=True)
         row.addWidget(self.replacement_preview)
         row.addWidget(self.icon_name, 1)
         layout.addLayout(row)
@@ -1338,7 +1352,7 @@ class IpaEditor(QMainWindow):
 
     def _choose_icon(self) -> None:
         filename, _ = QFileDialog.getOpenFileName(
-            self, "Choose a replacement icon", filter="Icon images (*.png *.jpg *.jpeg *.webp);;All files (*)",
+            self, "Choose a replacement icon", filter=ICON_FILTER,
         )
         if not filename:
             return
@@ -1390,7 +1404,7 @@ class IpaEditor(QMainWindow):
 
     def _clear_icon(self) -> None:
         self._icon_path = None
-        self.icon_name.setText("PNG, JPG, or WebP")
+        self.icon_name.setText("No replacement icon")
         self.replacement_preview.set_image(None)
         self._refresh_controls()
 

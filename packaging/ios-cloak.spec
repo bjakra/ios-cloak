@@ -2,8 +2,10 @@
 """PyInstaller spec for the iOS Cloak desktop GUI (``python/run_gui.py``).
 
 Bundles ``ios_cloak``, PySide6 (QtCore/QtGui/QtWidgets and the Qt plugins they
-need) and Pillow into a windowed ``iOS-Cloak`` executable, so the end user
-needs no Python installation. Unused heavy Qt modules (WebEngine, Quick/QML,
+need), Pillow and the optional Pillow image plugins (``pillow_heif`` for
+HEIC/HEIF with its native libheif, ``pillow_jxl`` for JPEG XL when installed)
+into a windowed ``iOS-Cloak`` executable, so the end user needs no Python
+installation. Unused heavy Qt modules (WebEngine, Quick/QML,
 Multimedia, 3D, ...) are excluded, and leftover Qt libraries or plugins that
 depend on them are filtered out to keep the AppImage and .exe lean.
 
@@ -22,7 +24,10 @@ Usage (from the repository root)::
 import os
 import re
 import sys
+from importlib.util import find_spec
 from pathlib import Path
+
+from PyInstaller.utils.hooks import collect_delvewheel_libs_directory, collect_submodules
 
 APP_NAME = "iOS-Cloak"
 REPO_ROOT = Path(SPECPATH).resolve().parent  # noqa: F821 - injected by PyInstaller
@@ -158,16 +163,41 @@ hiddenimports = [
     "ios_cloak.cli",
     "ios_cloak.core",
     "ios_cloak.gui",
+    "ios_cloak.preset",
     "PySide6.QtCore",
     "PySide6.QtGui",
     "PySide6.QtWidgets",
 ]
+extra_binaries = []
+extra_datas = []
+
+# Optional Pillow plugins, registered at runtime by
+# ios_cloak.core.register_optional_image_plugins() inside try/except. They are
+# bundled when installed in the build environment (pillow-heif is listed in
+# python/requirements.txt; pillow-jxl-plugin is the optional "jxl" extra).
+if find_spec("pillow_heif") is not None:
+    # HeifImagePlugin/as_plugin are imported dynamically by register_heif_opener().
+    hiddenimports += collect_submodules("pillow_heif") + ["_pillow_heif"]
+    # Linux/macOS: libheif, libde265 and libx265 live in pillow_heif.libs/ and are
+    # found through the extension's RPATH by PyInstaller's dependency analysis.
+    # Windows: the delvewheel-repaired wheel loads its DLLs via
+    # os.add_dll_directory(), which analysis cannot see, so collect them explicitly
+    # (this helper is a no-op on other platforms).
+    extra_datas, extra_binaries = collect_delvewheel_libs_directory(
+        "pillow_heif", datas=extra_datas, binaries=extra_binaries
+    )
+    print("ios-cloak.spec: bundling pillow_heif (HEIC/HEIF)")
+else:
+    print("ios-cloak.spec: WARNING pillow_heif not installed; HEIC/HEIF icons unsupported")
+if find_spec("pillow_jxl") is not None:
+    hiddenimports += collect_submodules("pillow_jxl")
+    print("ios-cloak.spec: bundling pillow_jxl (JPEG XL)")
 
 a = Analysis(  # noqa: F821
     [str(ENTRY_SCRIPT)],
     pathex=[str(PYTHON_DIR)],
-    binaries=[],
-    datas=[],
+    binaries=extra_binaries,
+    datas=extra_datas,
     hiddenimports=hiddenimports,
     hookspath=[],
     hooksconfig={},

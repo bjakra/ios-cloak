@@ -4,6 +4,24 @@ on:
   push:
     tags: ["v*"]
   workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag, e.g. v1.0.0 (blank: the selected tag ref, else v0.0.0-build.<run number>)"
+        type: string
+        required: false
+        default: ""
+      publish_release:
+        description: "Publish a GitHub Release with the AppImage, .exe and SHA256SUMS.txt"
+        type: boolean
+        default: true
+      prerelease:
+        description: "Mark as pre-release (always on when the tag contains '-')"
+        type: boolean
+        default: false
+      draft:
+        description: "Create the release as a draft"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -16,6 +34,55 @@ env:
   PYTHON_VERSION: "3.12"
 
 jobs:
+  meta:
+    name: Resolve release metadata
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.resolve.outputs.tag }}
+      prerelease: ${{ steps.resolve.outputs.prerelease }}
+      draft: ${{ steps.resolve.outputs.draft }}
+    steps:
+      # Inputs reach the script through env (never inline ${{ }}) to rule out
+      # script injection via the free-text tag input.
+      - name: Resolve tag, prerelease and draft
+        id: resolve
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          RUN_NUMBER: ${{ github.run_number }}
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_PRERELEASE: ${{ inputs.prerelease }}
+          INPUT_DRAFT: ${{ inputs.draft }}
+        run: |
+          # Trim surrounding whitespace only; interior spaces fail validation below.
+          tag="$(printf '%s' "${INPUT_TAG:-}" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
+          if [ -z "$tag" ]; then
+            if [ "$REF_TYPE" = "tag" ]; then
+              tag="$REF_NAME"
+            else
+              tag="v0.0.0-build.${RUN_NUMBER}"
+            fi
+          fi
+          if ! printf '%s' "$tag" | grep -Eq '^[A-Za-z0-9][A-Za-z0-9._+-]*$' \
+              || ! git check-ref-format "refs/tags/$tag"; then
+            echo "::error::Invalid release tag '$tag' (use e.g. v1.2.3 or v1.2.3-beta.1)"
+            exit 1
+          fi
+          prerelease=false
+          case "$tag" in *-*) prerelease=true ;; esac
+          draft=false
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            [ "${INPUT_PRERELEASE:-false}" = "true" ] && prerelease=true
+            [ "${INPUT_DRAFT:-false}" = "true" ] && draft=true
+          fi
+          {
+            echo "tag=$tag"
+            echo "prerelease=$prerelease"
+            echo "draft=$draft"
+          } >> "$GITHUB_OUTPUT"
+          echo "Release tag: $tag (prerelease=$prerelease, draft=$draft)" | tee -a "$GITHUB_STEP_SUMMARY"
+
   test:
     name: Python tests
     runs-on: ubuntu-latest
@@ -30,16 +97,17 @@ jobs:
           cache: pip
           cache-dependency-path: python/requirements.txt
 
-      # The test suite only needs Pillow; skip the large PySide6 download.
+      # The test suite needs Pillow (+ pillow-heif for the HEIC icon tests);
+      # skip the large PySide6 download.
       - name: Install dependencies
-        run: python -m pip install "Pillow>=10.0"
+        run: python -m pip install "Pillow>=10.0" "pillow-heif>=0.18"
 
       - name: Run tests
         run: python -m unittest discover -s tests/python -t tests/python -v
 
   linux:
     name: Linux AppImage (x86_64)
-    needs: test
+    needs: [meta, test]
     # Oldest supported hosted runner: the AppImage links against this glibc
     # (2.35), so building here lets it run on more distributions.
     runs-on: ubuntu-22.04
@@ -76,7 +144,7 @@ jobs:
         env:
           PYTHON: python
           APPIMAGETOOL: /usr/local/bin/appimagetool
-          VERSION: ${{ github.ref_type == 'tag' && github.ref_name || github.sha }}
+          VERSION: ${{ needs.meta.outputs.tag }}
         run: bash packaging/build_linux_appimage.sh
 
       - name: Smoke test (GUI must still be running after 15s)
@@ -101,7 +169,7 @@ jobs:
 
   windows:
     name: Windows portable exe (x64)
-    needs: test
+    needs: [meta, test]
     runs-on: windows-latest
     steps:
       - name: Checkout
@@ -142,8 +210,13 @@ jobs:
 
   release:
     name: Publish GitHub Release
-    if: startsWith(github.ref, 'refs/tags/v')
-    needs: [linux, windows]
+    # Tag pushes always publish; manual runs publish when publish_release is set.
+    # (Checking event_name on the tag branch means a manual run on a tag ref with
+    # publish_release unticked really does skip publishing.)
+    if: >-
+      (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v'))
+      || (github.event_name == 'workflow_dispatch' && inputs.publish_release)
+    needs: [meta, linux, windows]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -158,13 +231,18 @@ jobs:
         working-directory: dist
         run: sha256sum iOS-Cloak-linux-x86_64.AppImage iOS-Cloak-windows-x64.exe | tee SHA256SUMS.txt
 
+      # Creates the tag at this commit if it does not exist yet (manual runs).
       - name: Create release
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ needs.meta.outputs.tag }}
+          name: iOS Cloak ${{ needs.meta.outputs.tag }}
+          target_commitish: ${{ github.sha }}
+          draft: ${{ needs.meta.outputs.draft == 'true' }}
+          prerelease: ${{ needs.meta.outputs.prerelease == 'true' }}
+          generate_release_notes: true
+          fail_on_unmatched_files: true
           files: |
             dist/iOS-Cloak-linux-x86_64.AppImage
             dist/iOS-Cloak-windows-x64.exe
             dist/SHA256SUMS.txt
-          generate_release_notes: true
-          fail_on_unmatched_files: true
-          prerelease: ${{ contains(github.ref_name, '-') }}

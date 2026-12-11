@@ -8,7 +8,9 @@ Only the standard library plus Pillow is used:
   are preserved, so Mach-O executables stay executable.
 * ``plistlib`` reads binary (``bplist00``) and XML plists and writes
   ``Info.plist`` back as binary.
-* ``Pillow`` builds opaque, center-cropped app icons.
+* ``Pillow`` builds opaque, center-cropped app icons. Optional plugins are
+  registered when installed: ``pillow-heif`` (HEIC/HEIF, plus AVIF on
+  versions that provide it) and ``pillow-jxl-plugin`` (JPEG XL).
 """
 
 from __future__ import annotations
@@ -38,6 +40,8 @@ __all__ = [
     "PatchResult",
     "inspect_ipa",
     "macho_is_encrypted",
+    "register_optional_image_plugins",
+    "supported_icon_extensions",
     "patch_ipa",
     "parse_strings",
     "update_strings_file",
@@ -121,6 +125,68 @@ _NAME_KEYS = ("CFBundleDisplayName", "CFBundleName")
 
 _S_IFMT_DIR = stat.S_IFDIR | 0o755
 _S_IFMT_FILE = stat.S_IFREG | 0o644
+
+
+# --------------------------------------------------------------------------- #
+# Optional Pillow plugins (HEIC/HEIF/AVIF, JPEG XL)
+# --------------------------------------------------------------------------- #
+
+_optional_plugins: tuple[str, ...] | None = None
+
+
+def register_optional_image_plugins() -> tuple[str, ...]:
+    """Register optional Pillow image plugins if they are installed.
+
+    * ``pillow_heif``: HEIC/HEIF (and AVIF on pillow-heif versions that still
+      ship ``register_avif_opener``; recent Pillow decodes AVIF natively).
+    * ``pillow_jxl``: JPEG XL (registers itself on import).
+
+    Missing or broken plugins are skipped silently. Safe to call repeatedly;
+    returns the names of the plugins that are active.
+    """
+    global _optional_plugins
+    if _optional_plugins is not None:
+        return _optional_plugins
+    active: list[str] = []
+    try:
+        import pillow_heif
+    except ImportError:
+        pass
+    else:
+        try:
+            pillow_heif.register_heif_opener()
+            active.append("heif")
+            register_avif = getattr(pillow_heif, "register_avif_opener", None)
+            if register_avif is not None:
+                register_avif()
+                active.append("avif")
+        except Exception:  # a broken native libheif must never break patching
+            pass
+    try:
+        import pillow_jxl  # noqa: F401  (importing registers the JXL plugin)
+    except ImportError:
+        pass
+    else:
+        active.append("jxl")
+    _optional_plugins = tuple(active)
+    return _optional_plugins
+
+
+def supported_icon_extensions() -> list[str]:
+    """File extensions (e.g. ``".png"``, ``".heic"``) Pillow can open as icons."""
+    try:
+        from PIL import Image
+    except ImportError:  # pragma: no cover - dependency missing
+        return []
+    register_optional_image_plugins()
+    Image.init()
+    return sorted(ext for ext, fmt in Image.registered_extensions().items() if fmt in Image.OPEN)
+
+
+try:  # Register at import so every Image.open in ios_cloak (and the GUI) benefits.
+    register_optional_image_plugins()
+except Exception:  # pragma: no cover - defensive; registration already swallows errors
+    pass
 
 
 # --------------------------------------------------------------------------- #
@@ -410,13 +476,20 @@ def _render_icons(icon_path: Path) -> dict[str, bytes]:
 
     if not icon_path.is_file():
         raise IpaError(f"Icon file not found: {icon_path}")
+    register_optional_image_plugins()
     try:
         with Image.open(icon_path) as src:
+            src.seek(0)  # animated GIF/WebP/APNG, multi-page TIFF: use the first frame
             src.load()
             img = ImageOps.exif_transpose(src) or src
             rgba = img.convert("RGBA")
     except Exception as exc:
-        raise IpaError(f"Could not read icon image {icon_path.name}: {exc}") from exc
+        hint = ""
+        if icon_path.suffix.lower() in (".heic", ".heif", ".avif") and "heif" not in _optional_plugins_or_empty():
+            hint = " (install pillow-heif for HEIC/HEIF/AVIF support)"
+        elif icon_path.suffix.lower() == ".jxl" and "jxl" not in _optional_plugins_or_empty():
+            hint = " (install pillow-jxl-plugin for JPEG XL support)"
+        raise IpaError(f"Could not read icon image {icon_path.name}: {exc}{hint}") from exc
 
     # Flatten transparency onto opaque white -- iOS rejects transparent icons.
     background = Image.new("RGBA", rgba.size, (255, 255, 255, 255))
@@ -431,6 +504,10 @@ def _render_icons(icon_path: Path) -> dict[str, bytes]:
         square.save(buf, format="PNG")
         rendered[filename] = buf.getvalue()
     return rendered
+
+
+def _optional_plugins_or_empty() -> tuple[str, ...]:
+    return _optional_plugins or ()
 
 
 def _png_chunks(data: bytes):
