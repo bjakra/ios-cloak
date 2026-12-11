@@ -1,46 +1,43 @@
-"""CustomTkinter interface for inspecting and patching IPA archives."""
+"""Qt desktop interface for inspecting and patching IPA archives."""
 
 from __future__ import annotations
 
+import re
+import sys
+from dataclasses import dataclass
 from functools import partial
 from io import BytesIO
 from pathlib import Path
-from queue import Empty, SimpleQueue
-import re
 from tempfile import NamedTemporaryFile, TemporaryDirectory
-from threading import Thread
-from tkinter import BooleanVar, Canvas, Event, StringVar, colorchooser, filedialog, messagebox
-from typing import Callable, TypeVar
+from threading import Event
+from typing import Callable
 
-import customtkinter as ctk
-from PIL import Image, ImageChops, ImageDraw, ImageOps, ImageTk
+from PIL import Image, ImageChops, ImageDraw, ImageOps
+from PySide6.QtCore import QObject, QPointF, QRectF, QRunnable, QSize, Qt, QThreadPool, Signal, Slot
+from PySide6.QtGui import (
+    QCloseEvent, QColor, QIcon, QImage, QKeySequence, QMouseEvent, QPainter,
+    QPainterPath, QPalette, QPen, QPixmap, QShortcut,
+)
+from PySide6.QtWidgets import (
+    QApplication, QCheckBox, QColorDialog, QComboBox, QDialog, QFileDialog, QFormLayout,
+    QGroupBox, QHBoxLayout, QLabel, QLineEdit, QListWidget, QListWidgetItem, QMainWindow,
+    QMessageBox, QPlainTextEdit, QProgressBar, QPushButton, QScrollArea, QSlider,
+    QStyle, QVBoxLayout, QWidget,
+)
 
+from ios_cloak.appstore import AppStoreApp, search_app_store, download_artwork
 from ios_cloak.core import IpaMetadata, PatchOptions, PatchResult, inspect_ipa, patch_ipa
 
 
-BACKGROUND = ("#F3F6FB", "#0D1420")
-SURFACE = ("#FFFFFF", "#182233")
-INSET = ("#EDF2FA", "#111A29")
-BORDER = ("#D7E0EE", "#2B3A51")
-TEXT = ("#152039", "#EDF2FC")
-MUTED = ("#465978", "#A9B8D1")
-ACCENT = ("#2856B8", "#87A9FF")
-ACCENT_HOVER = ("#20499E", "#A7C0FF")
-ON_ACCENT = ("#FFFFFF", "#111D37")
-ERROR = ("#A32139", "#FF9AAB")
-
-PREVIEW_SIZE = 72
-PREVIEW_PIXELS = 2 * PREVIEW_SIZE
-EMPTY_PREVIEW = Image.new("RGBA", (PREVIEW_PIXELS, PREVIEW_PIXELS))
+IPA_FILTER = "iOS app archives (*.ipa *.IPA);;All files (*)"
+COUNTRIES = ("US", "DE", "GB", "FR", "JP", "CA", "AU")
 ICON_FORMATS = ("PNG", "JPEG", "WEBP")
-IPA_FILE_TYPES = [("iOS app archive", "*.ipa"), ("All files", "*.*")]
-OUTPUT_ICON_SIZE = 1024
+ICON_SIZE = 1024
 EDITOR_IMAGE_LIMIT = 2048
 UNDO_LIMIT = 12
-METADATA_LABELS = ("Name", "Bundle ID", "Version", "Build", "Min iOS", "PlugIns", "Watch apps", "Assets.car")
 EDIT_FIELDS = (
-    ("app_name", "New App Name"),
-    ("bundle_id", "New Bundle ID"),
+    ("app_name", "App Name"),
+    ("bundle_id", "Bundle ID"),
     ("version", "Version"),
     ("build_number", "Build Number"),
     ("minimum_os_version", "Minimum iOS Version"),
@@ -51,7 +48,16 @@ IOS_OPTIONS = (
     ("remove_supported_devices", "Remove UISupportedDevices"),
     ("strip_code_signature", "Strip _CodeSignature"),
 )
-JobResult = TypeVar("JobResult")
+METADATA_FIELDS = (
+    *EDIT_FIELDS,
+    ("plugins_count", "PlugIns"),
+    ("watch_count", "Watch apps"),
+    ("has_assets_car", "Assets.car"),
+)
+
+Progress = Callable[[int, str], None]
+Box = tuple[int, int, int, int]
+Point = tuple[int, int]
 
 
 def _read_icon(source: Path | BytesIO, max_size: int | None = None) -> Image.Image:
@@ -62,18 +68,15 @@ def _read_icon(source: Path | BytesIO, max_size: int | None = None) -> Image.Ima
 
 
 def _flatten(image: Image.Image, background: str) -> Image.Image:
+    if image.mode == "RGB":
+        return image
     flat = Image.new("RGBA", image.size, background)
     flat.alpha_composite(image)
     return flat.convert("RGB")
 
 
-def _render_preview(image: Image.Image) -> Image.Image:
-    size = PREVIEW_PIXELS
-    preview = ImageOps.fit(_flatten(image, "white"), (size, size), method=Image.Resampling.LANCZOS)
-    mask = Image.new("L", preview.size)
-    ImageDraw.Draw(mask).rounded_rectangle((0, 0, size - 1, size - 1), radius=size // 5, fill=255)
-    preview.putalpha(mask)
-    return preview
+def _preview(image: Image.Image) -> Image.Image:
+    return ImageOps.fit(_flatten(image, "white"), (192, 192), method=Image.Resampling.LANCZOS)
 
 
 def _inspect_with_preview(path: Path) -> tuple[IpaMetadata, Image.Image | None]:
@@ -81,7 +84,7 @@ def _inspect_with_preview(path: Path) -> tuple[IpaMetadata, Image.Image | None]:
     preview = None
     if metadata.icon_bytes is not None:
         try:
-            preview = _render_preview(_read_icon(BytesIO(metadata.icon_bytes)))
+            preview = _preview(_read_icon(BytesIO(metadata.icon_bytes), 512))
         except (OSError, ValueError, Image.DecompressionBombError):
             # A preview failure should not hide usable archive metadata.
             pass
@@ -95,6 +98,314 @@ def _next_clone_id(bundle_id: str) -> str:
     return f"{bundle_id[:match.start()]}.clone{int(match[1] or '1') + 1}"
 
 
+def _qimage(image: Image.Image) -> QImage:
+    rgba = image.convert("RGBA")
+    raw = rgba.tobytes()
+    return QImage(raw, rgba.width, rgba.height, rgba.width * 4, QImage.Format.Format_RGBA8888).copy()
+
+
+def _squircle(rect: QRectF) -> QPainterPath:
+    def point(x: float, y: float) -> QPointF:
+        return QPointF(rect.x() + x * rect.width(), rect.y() + y * rect.height())
+
+    path = QPainterPath(point(0.5, 0))
+    path.cubicTo(point(0.92, 0), point(1, 0.08), point(1, 0.5))
+    path.cubicTo(point(1, 0.92), point(0.92, 1), point(0.5, 1))
+    path.cubicTo(point(0.08, 1), point(0, 0.92), point(0, 0.5))
+    path.cubicTo(point(0, 0.08), point(0.08, 0), point(0.5, 0))
+    path.closeSubpath()
+    return path
+
+
+def _paint_icon(painter: QPainter, rect: QRectF, image: QImage) -> None:
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+    painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+    painter.setClipPath(_squircle(rect))
+    painter.drawImage(rect, image)
+    painter.setClipping(False)
+
+
+def _thumbnail(image: Image.Image) -> QIcon:
+    canvas = QPixmap(96, 96)
+    canvas.fill(Qt.GlobalColor.transparent)
+    canvas.setDevicePixelRatio(2)
+    painter = QPainter(canvas)
+    _paint_icon(painter, QRectF(0, 0, 48, 48), _qimage(image))
+    painter.end()
+    return QIcon(canvas)
+
+
+def _text(value: str = "", *, wrap: bool = False) -> QLabel:
+    label = QLabel(value)
+    label.setTextFormat(Qt.TextFormat.PlainText)
+    label.setWordWrap(wrap)
+    return label
+
+
+class IconPreview(QWidget):
+    def __init__(self) -> None:
+        super().__init__()
+        self.setFixedSize(76, 76)
+        self._image = QImage()
+
+    def set_image(self, image: Image.Image | None) -> None:
+        self._image = _qimage(image) if image is not None else QImage()
+        self.update()
+
+    def paintEvent(self, _event) -> None:
+        painter = QPainter(self)
+        rect = QRectF(self.rect()).adjusted(1, 1, -1, -1)
+        if self._image.isNull():
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+            painter.fillPath(_squircle(rect), self.palette().brush(QPalette.ColorRole.Button))
+            painter.setPen(self.palette().color(QPalette.ColorRole.ButtonText))
+            painter.drawText(rect, Qt.AlignmentFlag.AlignCenter, "No icon")
+        else:
+            _paint_icon(painter, rect, self._image)
+
+
+class _JobSignals(QObject):
+    done = Signal(object)
+    failed = Signal(str)
+    progress = Signal(int, str)
+
+    def __init__(self, parent: QObject, success: Callable, failure: Callable, progress: Progress | None) -> None:
+        super().__init__(parent)
+        self._success = success
+        self._failure = failure
+        self._progress = progress
+        self.done.connect(self._deliver, Qt.ConnectionType.QueuedConnection)
+        self.failed.connect(self._deliver_error, Qt.ConnectionType.QueuedConnection)
+        self.progress.connect(self._deliver_progress, Qt.ConnectionType.QueuedConnection)
+
+    @Slot(object)
+    def _deliver(self, result: object) -> None:
+        try:
+            self._success(result)
+        finally:
+            self.deleteLater()
+
+    @Slot(str)
+    def _deliver_error(self, message: str) -> None:
+        try:
+            self._failure(message)
+        finally:
+            self.deleteLater()
+
+    @Slot(int, str)
+    def _deliver_progress(self, percent: int, message: str) -> None:
+        if self._progress is not None:
+            self._progress(percent, message)
+
+
+class _Worker(QRunnable):
+    def __init__(self, work: Callable[[Progress], object], signals: _JobSignals) -> None:
+        super().__init__()
+        self._work = work
+        self._signals = signals
+
+    def run(self) -> None:
+        try:
+            result = self._work(self._signals.progress.emit)
+        except Exception as exc:
+            self._signals.failed.emit(str(exc) or type(exc).__name__)
+        else:
+            self._signals.done.emit(result)
+
+
+class _Jobs(QObject):
+    def __init__(self, parent: QObject) -> None:
+        super().__init__(parent)
+        self._pool = QThreadPool(self)
+        self._thumbnails = QThreadPool(self)
+        self._thumbnails.setMaxThreadCount(3)
+
+    def start(
+        self, work: Callable[[Progress], object], success: Callable, failure: Callable,
+        progress: Progress | None = None, *, thumbnail: bool = False,
+    ) -> None:
+        pool = self._thumbnails if thumbnail else self._pool
+        pool.start(_Worker(work, _JobSignals(self, success, failure, progress)))
+
+
+@dataclass
+class _CopySource:
+    title: str
+    name: str
+    values: dict[str, str | bool]
+    preview: Image.Image | None
+    notes: tuple[str, ...] = ()
+
+
+class CopySettingsDialog(QDialog):
+    def __init__(self, parent: QWidget, source: _CopySource) -> None:
+        super().__init__(parent)
+        self.setWindowTitle(source.title)
+        self.setMinimumWidth(440)
+        layout = QVBoxLayout(self)
+        overview = QHBoxLayout()
+        icon = IconPreview()
+        icon.set_image(source.preview)
+        overview.addWidget(icon)
+        details = QVBoxLayout()
+        details.addWidget(_text(source.name, wrap=True))
+        for note in source.notes:
+            details.addWidget(_text(note, wrap=True))
+        overview.addLayout(details, 1)
+        layout.addLayout(overview)
+
+        box = QGroupBox("Settings to copy")
+        form = QFormLayout(box)
+        self.fields: dict[str, QCheckBox] = {}
+        self.suffix = QCheckBox("Append .clone suffix")
+        self.suffix.setEnabled(False)
+        titles = dict(EDIT_FIELDS, icon="App Icon", enable_file_sharing="Files app sharing")
+        for key, value in source.values.items():
+            choice = QCheckBox(titles[key])
+            choice.setEnabled(key != "icon" or bool(value))
+            choice.toggled.connect(self._update_choices)
+            self.fields[key] = choice
+            if key == "icon":
+                value = "Available" if value else "Unavailable"
+            elif isinstance(value, bool):
+                value = "On" if value else "Off"
+            form.addRow(choice, _text(value or "—", wrap=True))
+            if key == "bundle_id":
+                self.suffix.setProperty("hasBundleId", bool(source.values[key]))
+                form.addRow("", self.suffix)
+        layout.addWidget(box)
+
+        actions = QHBoxLayout()
+        actions.addStretch()
+        cancel = QPushButton("Cancel")
+        cancel.clicked.connect(self.reject)
+        actions.addWidget(cancel)
+        self.copy = QPushButton("Copy Selected")
+        self.copy.setDefault(True)
+        self.copy.setEnabled(False)
+        self.copy.clicked.connect(self.accept)
+        actions.addWidget(self.copy)
+        layout.addLayout(actions)
+
+    def _update_choices(self) -> None:
+        bundle = self.fields.get("bundle_id")
+        self.suffix.setEnabled(bool(bundle and bundle.isChecked() and self.suffix.property("hasBundleId")))
+        self.copy.setEnabled(any(choice.isChecked() for choice in self.fields.values()))
+
+    def selection(self) -> set[str]:
+        return {key for key, choice in self.fields.items() if choice.isChecked()}
+
+
+class AppStoreDialog(QDialog):
+    def __init__(self, parent: QWidget, jobs: _Jobs) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("Search App Store")
+        self.resize(660, 480)
+        self._jobs = jobs
+        self._request = Event()
+        self.finished.connect(lambda _result: self._request.set())
+        self.selection: tuple[AppStoreApp, Image.Image | None] | None = None
+        self._previews: dict[int, Image.Image] = {}
+
+        layout = QVBoxLayout(self)
+        search_bar = QHBoxLayout()
+        self.query = QLineEdit()
+        self.query.setPlaceholderText("App name or keyword")
+        self.query.setAccessibleName("App Store search")
+        self.query.returnPressed.connect(self._start_search)
+        search_bar.addWidget(self.query, 1)
+        self.country = QComboBox()
+        self.country.addItems(COUNTRIES)
+        self.country.setAccessibleName("App Store country")
+        search_bar.addWidget(self.country)
+        self.search_button = QPushButton("Search")
+        self.search_button.setDefault(True)
+        self.search_button.clicked.connect(self._start_search)
+        search_bar.addWidget(self.search_button)
+        layout.addLayout(search_bar)
+        self.status = _text("Search by app name or keyword.")
+        layout.addWidget(self.status)
+        self.list = QListWidget()
+        self.list.setIconSize(QSize(48, 48))
+        self.list.setWordWrap(True)
+        self.list.itemSelectionChanged.connect(lambda: self.use_button.setEnabled(self.list.currentItem() is not None))
+        self.list.itemActivated.connect(lambda _item: self._choose())
+        layout.addWidget(self.list, 1)
+
+        actions = QHBoxLayout()
+        actions.addStretch()
+        close = QPushButton("Cancel")
+        close.clicked.connect(self.reject)
+        close.setAutoDefault(False)
+        actions.addWidget(close)
+        self.use_button = QPushButton("Choose App…")
+        self.use_button.setAutoDefault(False)
+        self.use_button.setEnabled(False)
+        self.use_button.clicked.connect(self._choose)
+        actions.addWidget(self.use_button)
+        layout.addLayout(actions)
+
+    def _start_search(self) -> None:
+        query = self.query.text().strip()
+        if not query or not self.search_button.isEnabled():
+            return
+        country = self.country.currentText()
+        self._request.set()
+        request = self._request = Event()
+        self.list.clear()
+        self._previews.clear()
+        self.status.setText("Searching App Store…")
+        self.search_button.setEnabled(False)
+        self._jobs.start(
+            lambda _report: search_app_store(query, country),
+            partial(self._show_results, request),
+            partial(self._search_error, request),
+        )
+
+    def _search_error(self, request: Event, message: str) -> None:
+        if not request.is_set():
+            self.status.setText(message)
+            self.search_button.setEnabled(True)
+
+    def _show_results(self, request: Event, apps: list[AppStoreApp]) -> None:
+        if request.is_set():
+            return
+        self.search_button.setEnabled(True)
+        self.status.setText(f"{len(apps)} results" if apps else "No apps found.")
+        placeholder = self.style().standardIcon(QStyle.StandardPixmap.SP_FileIcon)
+        for row, app in enumerate(apps):
+            details = " · ".join(value for value in (app.bundle_id, app.seller_name, app.version) if value)
+            item = QListWidgetItem(placeholder, f"{app.app_name}\n{details}")
+            item.setData(Qt.ItemDataRole.UserRole, app)
+            item.setSizeHint(QSize(0, 58))
+            self.list.addItem(item)
+            url = app.artwork_thumb_url or app.artwork_url
+            if url:
+                self._jobs.start(
+                    lambda _report, url=url: _fetch_thumbnail(request, url),
+                    partial(self._show_thumbnail, request, row),
+                    lambda _message: None,
+                    thumbnail=True,
+                )
+
+    def _show_thumbnail(self, request: Event, row: int, preview: Image.Image | None) -> None:
+        if not request.is_set() and preview is not None:
+            self._previews[row] = preview
+            self.list.item(row).setIcon(_thumbnail(preview))
+
+    def _choose(self) -> None:
+        item = self.list.currentItem()
+        if item is not None:
+            self.selection = item.data(Qt.ItemDataRole.UserRole), self._previews.get(self.list.currentRow())
+            self.accept()
+
+
+def _fetch_thumbnail(request: Event, url: str) -> Image.Image | None:
+    if request.is_set():
+        return None
+    return _preview(_read_icon(BytesIO(download_artwork(url)), 192))
+
+
 def _square_with_padding(image: Image.Image) -> Image.Image:
     side = max(image.size)
     square = Image.new("RGBA", (side, side))
@@ -102,7 +413,7 @@ def _square_with_padding(image: Image.Image) -> Image.Image:
     return square
 
 
-def _trim_bounds(image: Image.Image, tolerance: int) -> tuple[int, int, int, int]:
+def _trim_bounds(image: Image.Image, tolerance: int) -> Box:
     full = (0, 0, image.width, image.height)
     corners = ((0, 0), (image.width - 1, 0), (0, image.height - 1), (image.width - 1, image.height - 1))
     alpha = image.getchannel("A")
@@ -116,451 +427,708 @@ def _trim_bounds(image: Image.Image, tolerance: int) -> tuple[int, int, int, int
     for sample in samples:
         # A shared color at three corners is evidence of a uniform margin.
         if sum(max(abs(a - b) for a, b in zip(sample, other)) <= tolerance for other in samples) >= 3:
-            red, green, blue = ImageChops.difference(rgb, Image.new("RGB", rgb.size, sample)).split()
-            delta = ImageChops.lighter(red, ImageChops.lighter(green, blue))
-            return delta.point(threshold).getbbox() or full
+            delta = ImageChops.difference(rgb, Image.new("RGB", rgb.size, sample))
+            red, green, blue = delta.split()
+            return ImageChops.lighter(red, ImageChops.lighter(green, blue)).point(threshold).getbbox() or full
     return full
 
 
-class IpaEditor(ctk.CTk):
-    def __init__(self) -> None:
-        super().__init__(fg_color=BACKGROUND)
-        self.title("iOS Cloak")
-        self.geometry("1000x800")
-        self.minsize(800, 570)
-        self.grid_columnconfigure(0, weight=1)
-        self.grid_rowconfigure(1, weight=1)
-        self.protocol("WM_DELETE_WINDOW", self._close)
+class IconCanvas(QWidget):
+    changed = Signal()
 
+    def __init__(self, image: Image.Image) -> None:
+        super().__init__()
+        self.setMinimumSize(250, 250)
+        self.setCursor(Qt.CursorShape.CrossCursor)
+        self.image = image.copy()
+        self._original = image
+        self.background = "#ffffff"
+        self.ink = "#2856b8"
+        self.brush_size = 24
+        self.tool = "Crop"
+        self._history: list[tuple[Image.Image, str]] = []
+        self._start: Point | None = None
+        self._last_point: Point | None = None
+        self._trim_box: Box | None = None
+        self._paint_image = QImage()
+
+    def _view(self) -> QRectF:
+        scale = max(0.01, min((self.width() - 24) / self.image.width, (self.height() - 24) / self.image.height))
+        width, height = self.image.width * scale, self.image.height * scale
+        return QRectF((self.width() - width) / 2, (self.height() - height) / 2, width, height)
+
+    def paintEvent(self, _event) -> None:
+        if self._paint_image.isNull():
+            self._paint_image = _qimage(self.image)
+        painter = QPainter(self)
+        painter.fillRect(self.rect(), self.palette().brush(QPalette.ColorRole.Base))
+        view = self._view()
+        painter.fillRect(view, QColor(self.background))
+        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+        painter.drawImage(view, self._paint_image)
+        box = self._drag_box() if self.tool == "Crop" and self._start is not None else self._trim_box
+        if box is not None:
+            left, top, right, bottom = box
+            sx, sy = view.width() / self.image.width, view.height() / self.image.height
+            bounds = QRectF(view.x() + left * sx, view.y() + top * sy, (right - left) * sx, (bottom - top) * sy)
+            painter.setPen(QPen(Qt.GlobalColor.white, 1, Qt.PenStyle.SolidLine))
+            painter.drawRect(bounds)
+            painter.setPen(QPen(Qt.GlobalColor.black, 1, Qt.PenStyle.DashLine))
+            painter.drawRect(bounds)
+
+    def _image_point(self, position: QPointF) -> Point:
+        view = self._view()
+        x = int((position.x() - view.x()) * self.image.width / view.width())
+        y = int((position.y() - view.y()) * self.image.height / view.height())
+        return min(self.image.width - 1, max(0, x)), min(self.image.height - 1, max(0, y))
+
+    def mousePressEvent(self, event: QMouseEvent) -> None:
+        if event.button() != Qt.MouseButton.LeftButton or not self._view().contains(event.position()):
+            return
+        self._trim_box = None
+        point = self._image_point(event.position())
+        self._start = self._last_point = point
+        if self.tool == "Crop":
+            self.update()
+        else:
+            self._remember()
+            self._stroke(point, point)
+            self.changed.emit()
+
+    def mouseMoveEvent(self, event: QMouseEvent) -> None:
+        if self._last_point is None:
+            return
+        point = self._image_point(event.position())
+        previous, self._last_point = self._last_point, point
+        if self.tool == "Crop":
+            self.update()
+        elif point != previous:
+            self._stroke(previous, point)
+
+    def mouseReleaseEvent(self, event: QMouseEvent) -> None:
+        if event.button() != Qt.MouseButton.LeftButton or self._start is None:
+            return
+        self.mouseMoveEvent(event)
+        box = self._drag_box()
+        self._start = self._last_point = None
+        if self.tool == "Crop" and box is not None:
+            left, top, right, bottom = box
+            if right - left > 1 and bottom - top > 1:
+                self._replace(self.image.crop(box))
+        self.update()
+
+    def _drag_box(self) -> Box | None:
+        if self._start is None or self._last_point is None:
+            return None
+        x1, y1 = self._start
+        x2, y2 = self._last_point
+        return min(x1, x2), min(y1, y2), max(x1, x2) + 1, max(y1, y2) + 1
+
+    def _stroke(self, start: Point, point: Point) -> None:
+        size = max(1, round(self.brush_size * max(self.image.size) / ICON_SIZE))
+        fill = (0, 0, 0, 0) if self.tool == "Eraser" else self.ink
+        draw = ImageDraw.Draw(self.image)
+        draw.line((start, point), fill=fill, width=size)
+        x, y = point
+        radius = size // 2
+        draw.ellipse((x - radius, y - radius, x - radius + size - 1, y - radius + size - 1), fill=fill)
+        self._paint_image = QImage()
+        self.update()
+
+    def set_tool(self, tool: str) -> None:
+        self.tool = tool
+        self._start = self._last_point = None
+        self._trim_box = None
+        self.update()
+        self.changed.emit()
+
+    def preview_trim(self, tolerance: int) -> None:
+        self._trim_box = _trim_bounds(self.image, tolerance)
+        self.update()
+
+    def auto_trim(self, tolerance: int) -> None:
+        cropped = self.image.crop(_trim_bounds(self.image, tolerance))
+        self._replace(_square_with_padding(cropped))
+
+    def transform(self, method: Image.Transpose) -> None:
+        self._replace(self.image.transpose(method))
+
+    def set_background(self, color: str) -> None:
+        if color != self.background:
+            self._remember()
+            self.background = color
+            self.update()
+            self.changed.emit()
+
+    def _remember(self) -> None:
+        self._history.append((self.image.copy(), self.background))
+        if len(self._history) > UNDO_LIMIT:
+            del self._history[0]
+
+    def _image_changed(self) -> None:
+        self._start = self._last_point = None
+        self._trim_box = None
+        self._paint_image = QImage()
+        self.update()
+        self.changed.emit()
+
+    def _replace(self, image: Image.Image) -> None:
+        self._remember()
+        self.image = image
+        self._image_changed()
+
+    def can_undo(self) -> bool:
+        return bool(self._history)
+
+    def undo(self) -> None:
+        if self._history:
+            self.image, self.background = self._history.pop()
+            self._image_changed()
+
+    def reset(self) -> None:
+        self._remember()
+        self.image = self._original.copy()
+        self.background = "#ffffff"
+        self._image_changed()
+
+    def export(self) -> Image.Image:
+        square = _square_with_padding(self.image)
+        return _flatten(square, self.background).resize((ICON_SIZE, ICON_SIZE), Image.Resampling.LANCZOS)
+
+
+def _button(text: str, action: Callable) -> QPushButton:
+    button = QPushButton(text)
+    button.clicked.connect(action)
+    return button
+
+
+def _png_bytes(image: Image.Image) -> bytes:
+    with BytesIO() as data:
+        image.save(data, format="PNG")
+        return data.getvalue()
+
+
+class IconEditorDialog(QDialog):
+    def __init__(self, parent: QWidget, image: Image.Image) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("Edit Icon")
+        self.resize(880, 630)
+        layout = QVBoxLayout(self)
+        panel = QHBoxLayout()
+        layout.addLayout(panel, 1)
+        self.canvas = IconCanvas(image)
+        panel.addWidget(self.canvas, 1)
+
+        tools = QWidget()
+        tools.setMinimumWidth(210)
+        sidebar = QVBoxLayout(tools)
+        tool = QComboBox()
+        tool.addItems(("Crop", "Brush", "Eraser"))
+        tool.currentTextChanged.connect(self.canvas.set_tool)
+        toolbox = QFormLayout()
+        toolbox.addRow("Tool", tool)
+        sidebar.addLayout(toolbox)
+
+        self.tolerance_label = _text()
+        sidebar.addWidget(self.tolerance_label)
+        self.tolerance = QSlider(Qt.Orientation.Horizontal)
+        self.tolerance.setRange(0, 100)
+        self.tolerance.setValue(20)
+        self.tolerance.setAccessibleName("Trim tolerance")
+        self.tolerance.valueChanged.connect(self._preview_trim)
+        self.tolerance_label.setText("Trim tolerance: 20")
+        sidebar.addWidget(self.tolerance)
+        sidebar.addWidget(_button("Auto-Trim to Square", lambda: self.canvas.auto_trim(self.tolerance.value())))
+        sidebar.addWidget(_button("Rotate 90°", partial(self.canvas.transform, Image.Transpose.ROTATE_270)))
+        flips = QHBoxLayout()
+        flips.addWidget(_button("Flip H", partial(self.canvas.transform, Image.Transpose.FLIP_LEFT_RIGHT)))
+        flips.addWidget(_button("Flip V", partial(self.canvas.transform, Image.Transpose.FLIP_TOP_BOTTOM)))
+        sidebar.addLayout(flips)
+
+        self.brush_label = _text("Brush size: 24 px")
+        sidebar.addWidget(self.brush_label)
+        brush = QSlider(Qt.Orientation.Horizontal)
+        brush.setRange(1, 100)
+        brush.setValue(24)
+        brush.setAccessibleName("Brush size")
+        brush.valueChanged.connect(self._set_brush_size)
+        sidebar.addWidget(brush)
+        self.brush_color = _button("Brush Color…", self._choose_brush_color)
+        sidebar.addWidget(self.brush_color)
+
+        self.background_label = _text()
+        sidebar.addWidget(self.background_label)
+        fills = QHBoxLayout()
+        fills.addWidget(_button("White", partial(self.canvas.set_background, "#ffffff")))
+        fills.addWidget(_button("Black", partial(self.canvas.set_background, "#000000")))
+        fills.addWidget(_button("Custom…", self._choose_background))
+        sidebar.addLayout(fills)
+        sidebar.addStretch()
+        panel.addWidget(tools)
+
+        actions = QHBoxLayout()
+        self.status = _text(wrap=True)
+        actions.addWidget(self.status, 1)
+        self.undo = _button("Undo", self.canvas.undo)
+        actions.addWidget(self.undo)
+        actions.addWidget(_button("Reset", self.canvas.reset))
+        actions.addWidget(_button("Cancel", self.reject))
+        apply = _button("Apply Icon", self.accept)
+        apply.setDefault(True)
+        actions.addWidget(apply)
+        layout.addLayout(actions)
+
+        shortcut = QShortcut(QKeySequence(QKeySequence.StandardKey.Undo), self)
+        shortcut.activated.connect(self.canvas.undo)
+        self.canvas.changed.connect(self._sync_controls)
+        self._sync_controls()
+        self._set_brush_color(self.canvas.ink)
+
+    def _sync_controls(self) -> None:
+        self.undo.setEnabled(self.canvas.can_undo())
+        width, height = self.canvas.image.size
+        hint = {"Crop": "Drag to crop", "Brush": "Drag to paint", "Eraser": "Drag to reveal the background"}
+        self.status.setText(f"{width} × {height} · {hint[self.canvas.tool]}")
+        self.background_label.setText(f"Background fill: {self.canvas.background.upper()}")
+
+    def _preview_trim(self, value: int) -> None:
+        self.tolerance_label.setText(f"Trim tolerance: {value}")
+        self.canvas.preview_trim(value)
+
+    def _set_brush_size(self, size: int) -> None:
+        self.canvas.brush_size = size
+        self.brush_label.setText(f"Brush size: {size} px")
+
+    def _set_brush_color(self, color: str) -> None:
+        self.canvas.ink = color
+        swatch = QPixmap(14, 14)
+        swatch.fill(QColor(color))
+        self.brush_color.setIcon(QIcon(swatch))
+
+    def _choose_brush_color(self) -> None:
+        color = QColorDialog.getColor(QColor(self.canvas.ink), self, "Brush color")
+        if color.isValid():
+            self._set_brush_color(color.name())
+
+    def _choose_background(self) -> None:
+        color = QColorDialog.getColor(QColor(self.canvas.background), self, "Background fill color")
+        if color.isValid():
+            self.canvas.set_background(color.name())
+
+
+def _apply_theme(theme: str) -> None:
+    app = QApplication.instance()
+    app.setPalette(QPalette())
+    hints = app.styleHints()
+    schemes = {"System": Qt.ColorScheme.Unknown, "Light": Qt.ColorScheme.Light, "Dark": Qt.ColorScheme.Dark}
+    if hasattr(hints, "setColorScheme"):
+        hints.setColorScheme(schemes[theme])
+    if theme == "System":
+        return
+
+    # Some platforms expose a single system palette regardless of the override.
+    palette = app.palette()
+    dark = theme == "Dark"
+    if (palette.color(QPalette.ColorRole.Window).lightness() < 128) == dark:
+        return
+    roles = QPalette.ColorRole
+    colors = {
+        roles.Window: ("#f2f3f5", "#24262a"),
+        roles.WindowText: ("#202124", "#edf0f3"),
+        roles.Base: ("#ffffff", "#191b1e"),
+        roles.AlternateBase: ("#ebedf0", "#2c2f34"),
+        roles.ToolTipBase: ("#ffffff", "#2c2f34"),
+        roles.ToolTipText: ("#202124", "#edf0f3"),
+        roles.Text: ("#202124", "#edf0f3"),
+        roles.Button: ("#edf0f3", "#35383e"),
+        roles.ButtonText: ("#202124", "#edf0f3"),
+        roles.BrightText: ("#202124", "#ffffff"),
+        roles.Highlight: ("#2259a9", "#84aaf2"),
+        roles.HighlightedText: ("#ffffff", "#171b24"),
+        roles.PlaceholderText: ("#626871", "#adb3bd"),
+        roles.Link: ("#2259a9", "#a9c5ff"),
+    }
+    for role, pair in colors.items():
+        palette.setColor(role, QColor(pair[dark]))
+    for role in (roles.WindowText, roles.Text, roles.ButtonText, roles.PlaceholderText):
+        palette.setColor(QPalette.ColorGroup.Disabled, role, QColor("#90949c" if dark else "#747982"))
+    app.setPalette(palette)
+
+
+class IpaEditor(QMainWindow):
+    def __init__(self) -> None:
+        super().__init__()
+        self.setWindowTitle("iOS Cloak")
+        self.resize(960, 760)
+        self.setMinimumSize(720, 520)
+        self._jobs = _Jobs(self)
+        self._busy = False
         self._ipa_path: Path | None = None
         self._metadata: IpaMetadata | None = None
         self._icon_path: Path | None = None
         self._icon_temp: TemporaryDirectory | None = None
-        self._busy = False
-        self._updates: SimpleQueue[Callable[[], None]] = SimpleQueue()
-        self._edit_controls: list[ctk.CTkEntry | ctk.CTkButton | ctk.CTkCheckBox] = []
-        self._fields = {key: StringVar(master=self) for key, _ in EDIT_FIELDS}
-        defaults = PatchOptions()
-        self._options = {
-            key: BooleanVar(master=self, value=getattr(defaults, key)) for key, _ in IOS_OPTIONS
-        }
 
-        self._build_header()
-        workspace = ctk.CTkScrollableFrame(self, fg_color="transparent", corner_radius=0)
-        workspace.grid(row=1, column=0, sticky="nsew", padx=(24, 16))
-        workspace.grid_columnconfigure((0, 1), weight=1, uniform="columns")
-        left = ctk.CTkFrame(workspace, fg_color="transparent")
-        right = ctk.CTkFrame(workspace, fg_color="transparent")
-        left.grid(row=0, column=0, sticky="new", padx=(0, 8))
-        right.grid(row=0, column=1, sticky="new", padx=(8, 0))
+        root = QWidget()
+        self.setCentralWidget(root)
+        layout = QVBoxLayout(root)
+        layout.setContentsMargins(18, 14, 18, 14)
+        layout.setSpacing(12)
+
+        heading = QHBoxLayout()
+        title = _text("iOS Cloak")
+        font = title.font()
+        font.setPointSizeF(max(20, font.pointSizeF() * 1.65))
+        font.setBold(True)
+        title.setFont(font)
+        heading.addWidget(title)
+        heading.addStretch()
+        theme = QComboBox()
+        theme.addItems(("System", "Light", "Dark"))
+        theme.currentTextChanged.connect(_apply_theme)
+        theme_label = _text("Theme")
+        theme_label.setBuddy(theme)
+        heading.addWidget(theme_label)
+        heading.addWidget(theme)
+        layout.addLayout(heading)
+
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QScrollArea.Shape.NoFrame)
+        columns = QWidget()
+        workspace = QHBoxLayout(columns)
+        workspace.setContentsMargins(0, 0, 0, 0)
+        left = QVBoxLayout()
+        right = QVBoxLayout()
+        workspace.addLayout(left, 1)
+        workspace.addLayout(right, 1)
         self._build_source(left)
-        self._build_activity(left)
+        self._build_log(left)
         self._build_identity(right)
         self._build_icon_picker(right)
         self._build_options(right)
-        self._build_footer()
+        right.addStretch()
+        scroll.setWidget(columns)
+        layout.addWidget(scroll, 1)
+        self._build_footer(layout)
         self._refresh_controls()
 
-    def _build_header(self) -> None:
-        header = ctk.CTkFrame(self, fg_color="transparent")
-        header.grid(row=0, column=0, sticky="ew", padx=24, pady=(16, 12))
-        ctk.CTkLabel(header, text="iOS Cloak", text_color=TEXT, font=ctk.CTkFont(size=30, weight="bold")).pack(
-            side="left"
+    def _build_source(self, parent: QVBoxLayout) -> None:
+        group = QGroupBox("Input IPA")
+        box = QVBoxLayout(group)
+        self.choose_ipa = _button("Choose IPA…", self._choose_ipa)
+        self.choose_template = _button("Copy from Template IPA…", self._choose_template)
+        self.search_store = _button("Search App Store…", self._search_app_store)
+        actions = QHBoxLayout()
+        actions.addWidget(self.choose_ipa)
+        actions.addWidget(self.choose_template)
+        actions.addStretch()
+        box.addLayout(actions)
+        box.addWidget(self.search_store, alignment=Qt.AlignmentFlag.AlignLeft)
+        current = QHBoxLayout()
+        self.current_preview = IconPreview()
+        self.input_name = _text("No IPA selected", wrap=True)
+        self.input_name.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        current.addWidget(self.current_preview)
+        current.addWidget(self.input_name, 1)
+        box.addLayout(current)
+
+        self.encryption_note = QWidget()
+        warning = QHBoxLayout(self.encryption_note)
+        warning.setContentsMargins(0, 0, 0, 0)
+        badge = QLabel()
+        badge.setPixmap(self.style().standardIcon(QStyle.StandardPixmap.SP_MessageBoxWarning).pixmap(20, 20))
+        warning.addWidget(badge)
+        warning.addWidget(
+            _text("Encrypted (FairPlay)\nA patched copy still requires a decrypted binary to launch.", wrap=True), 1,
         )
-        appearance = ctk.CTkSegmentedButton(
-            header, values=["Light", "Dark"], command=ctk.set_appearance_mode,
-            fg_color=INSET, unselected_color=INSET, unselected_hover_color=BORDER,
-            selected_color=("#D4E1FD", "#304572"), selected_hover_color=("#C5D8FC", "#40598A"),
-            text_color=TEXT,
-        )
-        appearance.set(ctk.get_appearance_mode())
-        appearance.pack(side="right")
+        self.encryption_note.hide()
+        box.addWidget(self.encryption_note)
 
-    @staticmethod
-    def _card(parent: ctk.CTkFrame, title: str) -> ctk.CTkFrame:
-        card = ctk.CTkFrame(parent, fg_color=SURFACE, border_color=BORDER, border_width=1, corner_radius=14)
-        card.pack(fill="x", pady=(0, 14))
-        ctk.CTkLabel(
-            card, text=title, text_color=TEXT, font=ctk.CTkFont(size=17, weight="bold"),
-        ).pack(anchor="w", padx=16, pady=(12, 6))
-        return card
+        details = QFormLayout()
+        self.metadata_labels: dict[str, QLabel] = {}
+        for key, name in METADATA_FIELDS:
+            label = _text("—", wrap=True)
+            label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+            self.metadata_labels[key] = label
+            details.addRow(name, label)
+        box.addLayout(details)
+        parent.addWidget(group)
 
-    @staticmethod
-    def _secondary_button(parent: ctk.CTkFrame, text: str, command: Callable[[], None]) -> ctk.CTkButton:
-        return ctk.CTkButton(
-            parent, text=text, command=command, width=0, height=32,
-            fg_color=INSET, hover_color=BORDER, text_color=TEXT,
-        )
+    def _build_log(self, parent: QVBoxLayout) -> None:
+        box = QGroupBox("Activity")
+        layout = QVBoxLayout(box)
+        self.log = QPlainTextEdit()
+        self.log.setReadOnly(True)
+        self.log.setMinimumHeight(100)
+        layout.addWidget(self.log)
+        parent.addWidget(box, 1)
 
-    def _build_source(self, parent: ctk.CTkFrame) -> None:
-        card = self._card(parent, "Input IPA")
-        actions = ctk.CTkFrame(card, fg_color="transparent")
-        actions.pack(fill="x", padx=16, pady=(0, 10))
-        self._choose_ipa_button = self._secondary_button(actions, "Choose IPA…", self._choose_ipa)
-        self._choose_ipa_button.pack(side="left")
-        template = self._secondary_button(actions, "Copy from Template IPA…", self._choose_template)
-        template.pack(side="left", padx=(8, 0))
-        self._edit_controls.append(template)
-        self._input_name, self._current_preview = self._preview_row(card, "No IPA selected", "No icon")
-
-        details = ctk.CTkFrame(card, fg_color="transparent")
-        details.pack(fill="x", padx=16, pady=(2, 12))
-        details.grid_columnconfigure(1, weight=1)
-        self._metadata_values = []
-        for row, name in enumerate(METADATA_LABELS):
-            ctk.CTkLabel(details, text=name, text_color=MUTED, anchor="nw", width=98, height=23).grid(
-                row=row, column=0, sticky="nw", padx=(0, 8)
-            )
-            value = ctk.CTkLabel(details, text="—", text_color=TEXT, anchor="w", justify="left",
-                                 wraplength=198, height=23)
-            value.grid(row=row, column=1, sticky="ew")
-            self._metadata_values.append(value)
-
-    def _build_activity(self, parent: ctk.CTkFrame) -> None:
-        card = self._card(parent, "Activity")
-        self._log_box = ctk.CTkTextbox(
-            card, height=160, fg_color=INSET, text_color=TEXT, state="disabled", wrap="word",
-        )
-        self._log_box.pack(fill="x", padx=16, pady=(0, 16))
-
-    def _build_identity(self, parent: ctk.CTkFrame) -> None:
-        card = self._card(parent, "App identity")
-        ctk.CTkLabel(card, text="Leave fields blank to keep current values.", text_color=MUTED).pack(
-            anchor="w", padx=16
-        )
-        form = ctk.CTkFrame(card, fg_color="transparent")
-        form.pack(fill="x", padx=16, pady=(4, 14))
-        form.grid_columnconfigure(1, weight=1)
-        for row, (key, name) in enumerate(EDIT_FIELDS):
-            ctk.CTkLabel(form, text=name, text_color=TEXT, height=32).grid(
-                row=row, column=0, sticky="nw", padx=(0, 10), pady=4,
-            )
-            field = ctk.CTkFrame(form, fg_color="transparent")
-            field.grid(row=row, column=1, sticky="ew", pady=4)
-            entry = ctk.CTkEntry(
-                field, textvariable=self._fields[key], height=32, width=80,
-                fg_color=INSET, border_color=BORDER, text_color=TEXT,
-            )
-            entry.pack(fill="x")
-            self._edit_controls.append(entry)
+    def _build_identity(self, parent: QVBoxLayout) -> None:
+        box = QGroupBox("App identity")
+        form = QFormLayout(box)
+        self.fields: dict[str, QLineEdit] = {}
+        for key, label in EDIT_FIELDS:
+            entry = QLineEdit()
+            entry.setPlaceholderText("Keep current")
+            self.fields[key] = entry
+            form.addRow(label, entry)
             if key == "bundle_id":
-                self._bundle_entry = entry
-                suffix = self._secondary_button(field, "+ Clone Suffix", self._add_clone_suffix)
-                suffix.pack(anchor="w", pady=(4, 0))
-                self._edit_controls.append(suffix)
+                self.clone = _button("+ Clone Suffix", self._add_clone_suffix)
+                form.addRow("", self.clone)
+        parent.addWidget(box)
 
-    @staticmethod
-    def _preview_row(card: ctk.CTkFrame, text: str, placeholder: str) -> tuple[ctk.CTkLabel, ctk.CTkLabel]:
-        row = ctk.CTkFrame(card, fg_color="transparent")
-        row.pack(fill="x", padx=16, pady=(0, 10))
-        tile = ctk.CTkFrame(row, fg_color=INSET, corner_radius=16)
-        tile.pack(side="left", padx=(0, 12))
-        preview = ctk.CTkLabel(
-            tile, text=placeholder, width=PREVIEW_SIZE, height=PREVIEW_SIZE,
-            text_color=MUTED, font=ctk.CTkFont(size=12),
-        )
-        preview.pack()
-        name = ctk.CTkLabel(row, text=text, text_color=TEXT, wraplength=220, anchor="w", justify="left")
-        name.pack(side="left", fill="x", expand=True)
-        return name, preview
+    def _build_icon_picker(self, parent: QVBoxLayout) -> None:
+        box = QGroupBox("Replacement icon")
+        layout = QVBoxLayout(box)
+        row = QHBoxLayout()
+        self.replacement_preview = IconPreview()
+        self.icon_name = _text("PNG, JPG, or WebP", wrap=True)
+        row.addWidget(self.replacement_preview)
+        row.addWidget(self.icon_name, 1)
+        layout.addLayout(row)
+        actions = QHBoxLayout()
+        self.choose_icon = _button("Choose Image…", self._choose_icon)
+        self.edit_icon = _button("Edit Icon…", self._edit_icon)
+        self.clear_icon = _button("Clear", self._clear_icon)
+        for button in (self.choose_icon, self.edit_icon, self.clear_icon):
+            actions.addWidget(button)
+        actions.addStretch()
+        layout.addLayout(actions)
+        parent.addWidget(box)
 
-    def _build_icon_picker(self, parent: ctk.CTkFrame) -> None:
-        card = self._card(parent, "Replacement icon")
-        self._icon_name, self._replacement_preview = self._preview_row(card, "PNG, JPG, or WebP", "No icon")
-        actions = ctk.CTkFrame(card, fg_color="transparent")
-        actions.pack(fill="x", padx=16, pady=(0, 14))
-        choose = self._secondary_button(actions, "Choose Image…", self._choose_icon)
-        choose.pack(side="left")
-        self._edit_controls.append(choose)
-        self._edit_icon_button = self._secondary_button(actions, "Edit Icon…", self._edit_icon)
-        self._edit_icon_button.pack(side="left", padx=(8, 0))
-        self._clear_icon_button = self._secondary_button(actions, "Clear", self._clear_icon)
-        self._clear_icon_button.pack(side="left", padx=(8, 0))
+    def _build_options(self, parent: QVBoxLayout) -> None:
+        box = QGroupBox("iOS options")
+        layout = QVBoxLayout(box)
+        defaults = PatchOptions()
+        self.options: dict[str, QCheckBox] = {}
+        for key, label in IOS_OPTIONS:
+            checkbox = QCheckBox(label)
+            checkbox.setChecked(getattr(defaults, key))
+            self.options[key] = checkbox
+            layout.addWidget(checkbox)
+        parent.addWidget(box)
 
-    def _build_options(self, parent: ctk.CTkFrame) -> None:
-        card = self._card(parent, "iOS options")
-        for key, name in IOS_OPTIONS:
-            checkbox = ctk.CTkCheckBox(
-                card, text=name, variable=self._options[key], border_color=MUTED,
-                fg_color=ACCENT, hover_color=ACCENT_HOVER, checkmark_color=ON_ACCENT, text_color=TEXT,
-            )
-            checkbox.pack(anchor="w", padx=16, pady=(0, 8))
-            self._edit_controls.append(checkbox)
-
-    def _build_footer(self) -> None:
-        footer = ctk.CTkFrame(self, fg_color=SURFACE, corner_radius=12)
-        footer.grid(row=2, column=0, sticky="ew", padx=24, pady=(4, 16))
-        footer.grid_columnconfigure(0, weight=1)
-        self._status = ctk.CTkLabel(
-            footer, text="Choose an IPA to begin.", text_color=MUTED, anchor="w",
-            justify="left", wraplength=450,
-        )
-        self._status.grid(row=0, column=0, sticky="ew", padx=16, pady=(8, 4))
-        self._progress = ctk.CTkProgressBar(footer, progress_color=ACCENT, fg_color=INSET, height=7)
-        self._progress.grid(row=1, column=0, sticky="ew", padx=16, pady=(0, 13))
-        self._progress.set(0)
-        self._patch_button = ctk.CTkButton(
-            footer, text="Patch & Save IPA…", command=self._patch_and_save, height=40, width=172,
-            fg_color=ACCENT, hover_color=ACCENT_HOVER, text_color=ON_ACCENT,
-            font=ctk.CTkFont(size=14, weight="bold"),
-        )
-        self._patch_button.grid(row=0, column=1, rowspan=2, padx=(0, 12), pady=9)
+    def _build_footer(self, parent: QVBoxLayout) -> None:
+        row = QHBoxLayout()
+        progress = QVBoxLayout()
+        self.status = _text("Choose an IPA to begin.", wrap=True)
+        progress.addWidget(self.status)
+        self.progress = QProgressBar()
+        self.progress.setRange(0, 100)
+        self.progress.setValue(0)
+        progress.addWidget(self.progress)
+        row.addLayout(progress, 1)
+        self.patch = _button("Patch && Save IPA…", self._patch_and_save)
+        row.addWidget(self.patch)
+        parent.addLayout(row)
 
     def _refresh_controls(self) -> None:
         ready = self._ipa_path is not None and not self._busy
-        self._choose_ipa_button.configure(state="disabled" if self._busy else "normal")
-        for control in self._edit_controls:
-            control.configure(state="normal" if ready else "disabled")
+        self.choose_ipa.setEnabled(not self._busy)
+        for widget in (
+            self.choose_template, self.search_store, self.clone, self.choose_icon, self.patch,
+            *self.fields.values(), *self.options.values(),
+        ):
+            widget.setEnabled(ready)
         has_icon = self._icon_path is not None or (
             self._metadata is not None and self._metadata.icon_bytes is not None
         )
-        self._edit_icon_button.configure(state="normal" if ready and has_icon else "disabled")
-        self._clear_icon_button.configure(state="normal" if ready and self._icon_path else "disabled")
-        self._patch_button.configure(state="normal" if ready else "disabled")
+        self.edit_icon.setEnabled(ready and has_icon)
+        self.clear_icon.setEnabled(ready and self._icon_path is not None)
 
-    def _set_status(self, text: str, *, error: bool = False) -> None:
-        self._status.configure(text=text, text_color=ERROR if error else MUTED)
-
-    def _log(self, message: str) -> None:
-        self._log_box.configure(state="normal")
-        self._log_box.insert("end", message + "\n")
-        self._log_box.see("end")
-        self._log_box.configure(state="disabled")
-
-    def _show_error(self, title: str, message: str) -> None:
-        self._set_status(title, error=True)
-        self._log(f"{title} — {message}")
-        messagebox.showerror(title, message, parent=self)
+    def _error(self, title: str, message: str) -> None:
+        self.status.setText(title)
+        self.log.appendPlainText(f"{title} — {message}")
+        QMessageBox.critical(self, title, message)
 
     def _run_job(
-        self, work: Callable[[], JobResult], on_success: Callable[[JobResult], None], error_title: str,
+        self, work: Callable[[Progress], object], success: Callable, title: str, *, patch: bool = False,
     ) -> None:
         self._busy = True
         self._refresh_controls()
 
-        def worker() -> None:
-            # Only the main thread may read or update Tk state.
-            try:
-                result = work()
-            except Exception as exc:
-                callback = partial(self._show_error, error_title, str(exc) or type(exc).__name__)
-            else:
-                callback = partial(on_success, result)
-            self._updates.put(partial(self._finish_job, callback))
-
-        Thread(target=worker, daemon=True).start()
-        self.after(30, self._poll_updates)
-
-    def _finish_job(self, callback: Callable[[], None]) -> None:
-        try:
-            callback()
-        finally:
+        def idle() -> None:
             self._busy = False
             self._refresh_controls()
 
-    def _poll_updates(self) -> None:
-        for _ in range(32):
-            try:
-                callback = self._updates.get_nowait()
-            except Empty:
-                break
-            callback()
-        if self._busy:
-            self.after(30, self._poll_updates)
+        def done(result: object) -> None:
+            idle()
+            success(result)
+
+        def failed(message: str) -> None:
+            idle()
+            self._error(title, message)
+
+        self._jobs.start(work, done, failed, self._show_progress if patch else None)
 
     def _choose_ipa(self) -> None:
-        path = filedialog.askopenfilename(parent=self, title="Choose an IPA", filetypes=IPA_FILE_TYPES)
+        path, _ = QFileDialog.getOpenFileName(self, "Choose an IPA", filter=IPA_FILTER)
         if path:
             self._inspect_path(Path(path))
 
     def _inspect_path(self, path: Path) -> None:
-        self._set_status("Inspecting IPA…")
-        self._progress.set(0)
-        self._log(f"Inspecting {path.name}")
-
+        self.status.setText("Inspecting IPA…")
+        self.progress.setValue(0)
+        self.log.appendPlainText(f"Inspecting {path.name}")
         self._run_job(
-            partial(_inspect_with_preview, path),
+            lambda _report: _inspect_with_preview(path),
             lambda result: self._show_metadata(path, *result),
             "Could not inspect IPA",
         )
 
+    def _show_metadata(self, path: Path, metadata: IpaMetadata, preview: Image.Image | None) -> None:
+        self._ipa_path = path
+        self._metadata = metadata
+        self.input_name.setText(path.name)
+        self.current_preview.set_image(preview)
+        self.encryption_note.setVisible(bool(getattr(metadata, "is_encrypted", False)))
+        for key, label in self.metadata_labels.items():
+            value = getattr(metadata, key)
+            if key == "has_assets_car":
+                value = "Present" if value else "Absent"
+            label.setText(str(value) if value != "" else "—")
+        for entry in self.fields.values():
+            entry.clear()
+        self._clear_icon()
+        self.status.setText("Ready to patch.")
+        self.log.appendPlainText(f"Loaded {path.name}")
+
+    def _add_clone_suffix(self) -> None:
+        field = self.fields["bundle_id"]
+        bundle_id = field.text().strip() or (self._metadata.bundle_id if self._metadata is not None else "")
+        if not bundle_id:
+            self.status.setText("Enter a bundle ID before adding a clone suffix.")
+            field.setFocus()
+            return
+        field.setText(_next_clone_id(bundle_id))
+        self.status.setText("Ready to patch.")
+
     def _choose_template(self) -> None:
-        filename = filedialog.askopenfilename(parent=self, title="Choose a template IPA", filetypes=IPA_FILE_TYPES)
+        filename, _ = QFileDialog.getOpenFileName(self, "Choose a template IPA", filter=IPA_FILTER)
         if not filename:
             return
         path = Path(filename)
-        self._set_status("Inspecting template IPA…")
+        self.status.setText("Inspecting template IPA…")
         self._run_job(
-            partial(_inspect_with_preview, path),
+            lambda _report: _inspect_with_preview(path),
             lambda result: self._show_template(path, *result),
             "Could not inspect template IPA",
         )
 
     def _show_template(self, path: Path, metadata: IpaMetadata, preview: Image.Image | None) -> None:
-        self._set_status("Ready to patch.")
-        dialog = ctk.CTkToplevel(self, fg_color=BACKGROUND)
-        dialog.title("Copy from Template IPA")
-        dialog.resizable(False, False)
-        card = self._card(dialog, "Template IPA")
-        name, icon = self._preview_row(card, path.name, "No icon")
-        name.configure(wraplength=290)
-        self._set_preview(icon, preview, "Unavailable")
+        self.status.setText("Ready to patch.")
         assets = "Assets.car present" if metadata.has_assets_car else "Assets.car absent"
-        counts = f"{metadata.plugins_count} PlugIns · {metadata.watch_count} Watch apps · {assets}"
-        ctk.CTkLabel(card, text=counts, text_color=MUTED).pack(anchor="w", padx=16, pady=(0, 10))
-        card.pack_configure(padx=16, pady=(16, 10))
+        notes = (f"{metadata.plugins_count} PlugIns · {metadata.watch_count} Watch apps · {assets}",)
+        if getattr(metadata, "is_encrypted", False):
+            notes = ("Encrypted — template OK", *notes)
+        values = {
+            "app_name": metadata.app_name, "bundle_id": metadata.bundle_id, "icon": preview is not None,
+            "version": metadata.version, "build_number": metadata.build_number,
+            "minimum_os_version": metadata.minimum_os_version, "enable_file_sharing": metadata.file_sharing_enabled,
+        }
+        source = _CopySource("Copy from Template IPA", path.name, values, preview, notes)
+        selection, suffix = self._select_fields(source)
+        artwork = (metadata.icon_bytes, preview) if metadata.icon_bytes is not None and preview is not None else None
+        self._copy_settings(source, selection, suffix, artwork)
 
-        choices = self._card(dialog, "Choose settings to copy")
-        choices.pack_configure(padx=16, pady=(0, 10))
-        form = ctk.CTkFrame(choices, fg_color="transparent")
-        form.pack(fill="x", padx=16, pady=(0, 12))
-        form.grid_columnconfigure(1, weight=1)
-        items = (
-            ("app_name", "App Name", metadata.app_name),
-            ("bundle_id", "Bundle ID", metadata.bundle_id),
-            ("icon", "App Icon", "Available" if preview is not None else "Unavailable"),
-            ("version", "Version", metadata.version),
-            ("build_number", "Build Number", metadata.build_number),
-            ("minimum_os_version", "Minimum iOS Version", metadata.minimum_os_version),
-            ("enable_file_sharing", "Files app sharing", "On" if metadata.file_sharing_enabled else "Off"),
-        )
-        selected = {key: BooleanVar(master=dialog) for key, _, _ in items}
-        append_suffix = BooleanVar(master=dialog)
+    def _search_app_store(self) -> None:
+        dialog = AppStoreDialog(self, self._jobs)
+        result = dialog.exec()
+        selection = dialog.selection
+        dialog.deleteLater()
+        if result == QDialog.DialogCode.Accepted and selection is not None:
+            self._show_store_template(*selection)
 
-        def update_choices() -> None:
-            suffix.configure(state="normal" if selected["bundle_id"].get() and metadata.bundle_id else "disabled")
-            apply_button.configure(state="normal" if any(item.get() for item in selected.values()) else "disabled")
-
-        for row, (key, label, value) in enumerate(items):
-            if row >= 2:
-                row += 1
-            checkbox = ctk.CTkCheckBox(form, text=label, variable=selected[key], command=update_choices)
-            checkbox.grid(row=row, column=0, sticky="w", padx=(0, 12), pady=4)
-            if key == "icon" and preview is None:
-                checkbox.configure(state="disabled")
-            ctk.CTkLabel(form, text=value or "—", text_color=MUTED, justify="left", wraplength=216).grid(
-                row=row, column=1, sticky="w",
-            )
-        suffix = ctk.CTkCheckBox(form, text="Append .clone suffix", variable=append_suffix, state="disabled")
-        suffix.grid(row=2, column=0, columnspan=2, sticky="w", padx=(24, 0), pady=(0, 6))
-
-        def apply() -> None:
-            if selected["icon"].get() and metadata.icon_bytes is not None and preview is not None:
-                try:
-                    self._use_generated_icon(metadata.icon_bytes, preview, f"Icon from {path.name}")
-                except OSError as exc:
-                    messagebox.showerror("Could not copy template icon", str(exc), parent=dialog)
-                    return
-            for key, field in self._fields.items():
-                if selected[key].get():
-                    value = getattr(metadata, key)
-                    if key == "bundle_id" and value and append_suffix.get():
-                        value = _next_clone_id(value)
-                    field.set(value)
-            if selected["enable_file_sharing"].get():
-                self._options["enable_file_sharing"].set(metadata.file_sharing_enabled)
-            self._set_status("Template settings copied.")
-            self._log(f"Copied selected settings from {path.name}")
-            dialog.destroy()
-
-        actions = ctk.CTkFrame(dialog, fg_color="transparent")
-        actions.pack(fill="x", padx=16, pady=(0, 16))
-        apply_button = ctk.CTkButton(actions, text="Copy Selected", command=apply, state="disabled")
-        apply_button.pack(side="right")
-        self._secondary_button(actions, "Cancel", dialog.destroy).pack(side="right", padx=(0, 8))
-        self._show_modal(dialog)
-
-    def _show_modal(self, dialog: ctk.CTkToplevel) -> None:
-        def claim_focus() -> None:
-            dialog.grab_set()
-            dialog.focus_set()
-
-        dialog.transient(self)
-        if dialog.winfo_viewable():
-            claim_focus()
-        else:
-            dialog.bind("<Map>", lambda event: claim_focus() if event.widget is dialog else None, add="+")
-        dialog.bind("<Escape>", lambda _event: dialog.destroy(), add="+")
-
-    def _show_metadata(self, path: Path, metadata: IpaMetadata, preview: Image.Image | None) -> None:
-        self._ipa_path = path
-        self._metadata = metadata
-        self._input_name.configure(text=path.name)
-        self._set_preview(self._current_preview, preview, "Unavailable")
-        values = (
-            metadata.app_name, metadata.bundle_id, metadata.version, metadata.build_number,
-            metadata.minimum_os_version, str(metadata.plugins_count), str(metadata.watch_count),
-            "Present" if metadata.has_assets_car else "Absent",
-        )
-        for label, value in zip(self._metadata_values, values):
-            label.configure(text=value or "—")
-        for field in self._fields.values():
-            field.set("")
-        self._clear_icon()
-        self._set_status("Ready to patch.")
-        self._log(f"Loaded {path.name}")
-
-    @staticmethod
-    def _set_preview(label: ctk.CTkLabel, preview: Image.Image | None, placeholder: str = "") -> None:
-        bitmap = preview if preview is not None else EMPTY_PREVIEW
-        image = ctk.CTkImage(light_image=bitmap, size=(PREVIEW_SIZE, PREVIEW_SIZE))
-        label.configure(image=image, text="" if preview is not None else placeholder)
-
-    def _add_clone_suffix(self) -> None:
-        field = self._fields["bundle_id"]
-        bundle_id = field.get().strip()
-        if not bundle_id and self._metadata:
-            bundle_id = self._metadata.bundle_id
-        if not bundle_id:
-            self._set_status("Enter a bundle ID before adding a clone suffix.", error=True)
-            self._bundle_entry.focus_set()
+    def _show_store_template(self, app: AppStoreApp, preview: Image.Image | None) -> None:
+        values = {
+            "app_name": app.app_name, "bundle_id": app.bundle_id,
+            "icon": bool(app.artwork_url or app.artwork_thumb_url),
+            "version": app.version, "minimum_os_version": app.minimum_os_version,
+        }
+        source = _CopySource("Copy from App Store", app.app_name or app.bundle_id, values, preview, (app.seller_name,))
+        selected, suffix = self._select_fields(source)
+        if "icon" not in selected:
+            self._copy_settings(source, selected, suffix)
             return
-        field.set(_next_clone_id(bundle_id))
-        self._set_status("Ready to patch.")
+        self.status.setText("Downloading App Store artwork…")
+
+        def fetch(_report: Progress) -> tuple[bytes, Image.Image]:
+            png = download_artwork(app.artwork_url, fallback_url=app.artwork_thumb_url)
+            return png, _preview(_read_icon(BytesIO(png), 512))
+
+        self._run_job(
+            fetch, lambda artwork: self._copy_settings(source, selected, suffix, artwork),
+            "Could not download App Store artwork",
+        )
+
+    def _select_fields(self, source: _CopySource) -> tuple[set[str], bool]:
+        dialog = CopySettingsDialog(self, source)
+        accepted = dialog.exec() == QDialog.DialogCode.Accepted
+        selected = dialog.selection() if accepted else set()
+        suffix = dialog.suffix.isEnabled() and dialog.suffix.isChecked()
+        dialog.deleteLater()
+        return selected, suffix
+
+    def _copy_settings(
+        self, source: _CopySource, selection: set[str], suffix: bool,
+        artwork: tuple[bytes, Image.Image] | None = None,
+    ) -> None:
+        if not selection:
+            return
+        if "icon" in selection and artwork is not None:
+            try:
+                self._use_generated_icon(*artwork, f"Icon from {source.name}")
+            except OSError as exc:
+                self._error("Could not save copied icon", str(exc))
+                return
+        for key in selection:
+            if key in self.fields:
+                value = str(source.values[key])
+                if key == "bundle_id" and value and suffix:
+                    value = _next_clone_id(value)
+                self.fields[key].setText(value)
+            elif key == "enable_file_sharing":
+                self.options[key].setChecked(bool(source.values[key]))
+        self.status.setText("Template settings copied.")
+        self.log.appendPlainText(f"Copied selected settings from {source.name}")
 
     def _choose_icon(self) -> None:
-        path = filedialog.askopenfilename(
-            parent=self, title="Choose a replacement icon",
-            filetypes=[("Icon image", ("*.png", "*.jpg", "*.jpeg", "*.webp"))],
+        filename, _ = QFileDialog.getOpenFileName(
+            self, "Choose a replacement icon", filter="Icon images (*.png *.jpg *.jpeg *.webp);;All files (*)",
         )
-        if not path:
+        if not filename:
             return
-        icon_path = Path(path)
-        self._set_status("Loading icon preview…")
+        path = Path(filename)
+        self.status.setText("Loading icon preview…")
         self._run_job(
-            lambda: _render_preview(_read_icon(icon_path)),
-            lambda preview: self._show_replacement_icon(icon_path, preview),
+            lambda _report: _preview(_read_icon(path, 512)),
+            partial(self._show_replacement_icon, path),
             "Could not load icon",
         )
 
     def _edit_icon(self) -> None:
-        source: Path | BytesIO
         if self._icon_path is not None:
             source = self._icon_path
         elif self._metadata is not None and self._metadata.icon_bytes is not None:
             source = BytesIO(self._metadata.icon_bytes)
         else:
             return
-        self._set_status("Opening icon editor…")
+        self.status.setText("Opening icon editor…")
         self._run_job(
-            partial(_read_icon, source, EDITOR_IMAGE_LIMIT),
-            self._show_icon_editor,
-            "Could not open icon editor",
+            lambda _report: _read_icon(source, EDITOR_IMAGE_LIMIT),
+            self._show_icon_editor, "Could not open icon editor",
         )
 
     def _show_icon_editor(self, image: Image.Image) -> None:
-        self._set_status("Ready to patch.")
-        self._show_modal(IconEditorDialog(self, image, self._apply_edited_icon))
-
-    def _apply_edited_icon(self, dialog: ctk.CTkToplevel, image: Image.Image) -> bool:
-        try:
-            with BytesIO() as png:
-                image.save(png, format="PNG")
-                self._use_generated_icon(png.getvalue(), _render_preview(image.convert("RGBA")), "Edited icon.png")
-        except OSError as exc:
-            messagebox.showerror("Could not save edited icon", str(exc), parent=dialog)
-            return False
-        return True
+        self.status.setText("Ready to patch.")
+        dialog = IconEditorDialog(self, image)
+        if dialog.exec() == QDialog.DialogCode.Accepted:
+            try:
+                icon = dialog.canvas.export()
+                self._use_generated_icon(_png_bytes(icon), _preview(icon), "Edited icon.png")
+            except OSError as exc:
+                self._error("Could not save edited icon", str(exc))
+        dialog.deleteLater()
 
     def _use_generated_icon(self, data: bytes, preview: Image.Image, name: str) -> None:
         if self._icon_temp is None:
@@ -571,34 +1139,36 @@ class IpaEditor(ctk.CTk):
 
     def _show_replacement_icon(self, path: Path, preview: Image.Image, name: str | None = None) -> None:
         self._icon_path = path
-        self._icon_name.configure(text=name or path.name)
-        self._set_preview(self._replacement_preview, preview)
-        self._set_status("Ready to patch.")
+        self.icon_name.setText(name or path.name)
+        self.replacement_preview.set_image(preview)
+        self.status.setText("Ready to patch.")
         self._refresh_controls()
 
     def _clear_icon(self) -> None:
         self._icon_path = None
-        self._icon_name.configure(text="PNG, JPG, or WebP")
-        self._set_preview(self._replacement_preview, None, "No icon")
+        self.icon_name.setText("PNG, JPG, or WebP")
+        self.replacement_preview.set_image(None)
         self._refresh_controls()
 
     def _patch_and_save(self) -> None:
         source = self._ipa_path
         if source is None or self._busy:
             return
-        filename = filedialog.asksaveasfilename(
-            parent=self, title="Save patched IPA", defaultextension=".ipa",
-            filetypes=IPA_FILE_TYPES,
-            initialdir=str(source.parent), initialfile=f"{source.stem}-patched.ipa",
-        )
-        if not filename:
+        dialog = QFileDialog(self, "Save patched IPA", str(source.parent), IPA_FILTER)
+        dialog.setAcceptMode(QFileDialog.AcceptMode.AcceptSave)
+        dialog.setDefaultSuffix("ipa")
+        dialog.selectFile(f"{source.stem}-patched.ipa")
+        accepted = dialog.exec() == QDialog.DialogCode.Accepted
+        files = dialog.selectedFiles() if accepted else []
+        dialog.deleteLater()
+        if not files:
             return
-        output = Path(filename)
+        output = Path(files[0])
         if output.suffix.lower() != ".ipa":
-            self._show_error("Use an .ipa extension", "Choose a filename ending in .ipa.")
+            self._error("Use an .ipa extension", "Choose a filename ending in .ipa.")
             return
 
-        fields = {key: field.get().strip() or None for key, field in self._fields.items()}
+        fields = {key: entry.text().strip() or None for key, entry in self.fields.items()}
         options = PatchOptions(
             app_name=fields["app_name"],
             bundle_id=fields["bundle_id"],
@@ -606,348 +1176,63 @@ class IpaEditor(ctk.CTk):
             build_number=fields["build_number"],
             minimum_os_version=fields["minimum_os_version"],
             icon_path=self._icon_path,
-            strip_extensions=self._options["strip_extensions"].get(),
-            enable_file_sharing=self._options["enable_file_sharing"].get(),
-            remove_supported_devices=self._options["remove_supported_devices"].get(),
-            strip_code_signature=self._options["strip_code_signature"].get(),
+            strip_extensions=self.options["strip_extensions"].isChecked(),
+            enable_file_sharing=self.options["enable_file_sharing"].isChecked(),
+            remove_supported_devices=self.options["remove_supported_devices"].isChecked(),
+            strip_code_signature=self.options["strip_code_signature"].isChecked(),
         )
-        self._progress.set(0)
-        self._set_status("Preparing patch…")
-        self._log(f"Patching {source.name}")
-
-        def report_progress(percent: int, message: str) -> None:
-            self._updates.put(partial(self._show_progress, percent, message))
-
+        self.progress.setValue(0)
+        self.status.setText("Preparing patch…")
+        self.log.appendPlainText(f"Patching {source.name}")
         self._run_job(
-            lambda: patch_ipa(source, output, options, on_progress=report_progress),
-            partial(self._show_result, source),
-            "Could not patch IPA",
+            lambda report: patch_ipa(source, output, options, on_progress=report),
+            partial(self._show_result, source), "Could not patch IPA", patch=True,
         )
 
     def _show_progress(self, percent: int, message: str) -> None:
-        self._progress.set(percent / 100)
-        self._set_status(f"{percent}% · {message}")
-        self._log(f"{percent:>3}%  {message}")
+        self.progress.setValue(percent)
+        self.status.setText(message)
+        self.log.appendPlainText(f"{percent:>3}%  {message}")
 
     def _show_result(self, source: Path, result: PatchResult) -> None:
-        self._progress.set(1)
-        self._set_status(f"Saved {result.output_path.name}")
-        self._log(f"Saved to {result.output_path}")
+        self.progress.setValue(100)
+        self.status.setText(f"Saved {result.output_path.name}")
+        self.log.appendPlainText(f"Saved to {result.output_path}")
         for line in result.summary:
-            self._log(line)
-        details = "\n".join(f"• {line}" for line in result.summary)
-        message = f"Saved to\n{result.output_path}"
-        if details:
-            message += f"\n\n{details}"
-        messagebox.showinfo("IPA saved", message, parent=self)
+            self.log.appendPlainText(line)
+        box = QMessageBox(QMessageBox.Icon.Information, "IPA saved", "", parent=self)
+        box.setTextFormat(Qt.TextFormat.PlainText)
+        box.setText(f"Saved to\n{result.output_path}")
+        box.setInformativeText("\n".join(f"• {line}" for line in result.summary))
+        box.exec()
+        box.deleteLater()
         if source == result.output_path:
-            self.after_idle(self._inspect_path, source)
+            self._inspect_path(source)
 
-    def _close(self) -> None:
+    def closeEvent(self, event: QCloseEvent) -> None:
         if self._busy:
-            self._set_status("Wait for the current operation to finish.")
-        else:
-            self.destroy()
-
-    def destroy(self) -> None:
-        try:
-            super().destroy()
-        finally:
-            if self._icon_temp is not None:
-                self._icon_temp.cleanup()
-
-
-class IconEditorDialog(ctk.CTkToplevel):
-    def __init__(
-        self, parent: IpaEditor, image: Image.Image, on_apply: Callable[[ctk.CTkToplevel, Image.Image], bool],
-    ) -> None:
-        super().__init__(parent, fg_color=BACKGROUND)
-        self.title("Edit Icon")
-        self.geometry("880x680")
-        self.minsize(630, 460)
-        self.grid_columnconfigure(0, weight=1)
-        self.grid_rowconfigure(0, weight=1)
-        self._on_apply = on_apply
-        self._original = image
-        self._image = image.copy()
-        self._background = "#ffffff"
-        self._brush_color = "#2856b8"
-        self._history: list[tuple[Image.Image, str]] = []
-        self._start: tuple[int, int] | None = None
-        self._last_point: tuple[int, int] | None = None
-        self._trim_box: tuple[int, int, int, int] | None = None
-        self._redraw_id: str | None = None
-        self._photo: ImageTk.PhotoImage | None = None
-        self._view = (0, 0, 1, 1)
-
-        canvas_bg = INSET[ctk.get_appearance_mode() == "Dark"]
-        self._canvas = Canvas(self, bg=canvas_bg, highlightthickness=0, cursor="crosshair")
-        self._canvas.grid(row=0, column=0, sticky="nsew", padx=(14, 8), pady=(14, 8))
-        self._canvas_image = self._canvas.create_image(0, 0, anchor="nw")
-
-        tools = ctk.CTkScrollableFrame(self, width=216, fg_color=SURFACE)
-        tools.grid(row=0, column=1, sticky="ns", padx=(0, 14), pady=(14, 8))
-        self._build_tools(tools)
-        self._build_actions()
-        self._canvas.bind("<Configure>", lambda _event: self._schedule_redraw())
-        self._canvas.bind("<ButtonPress-1>", self._pointer_down)
-        self._canvas.bind("<B1-Motion>", self._pointer_move)
-        self._canvas.bind("<ButtonRelease-1>", self._pointer_up)
-        self.bind("<Control-z>", lambda _event: self._undo())
-        self._update_status()
-        self._schedule_redraw()
-
-    def _build_tools(self, tools: ctk.CTkScrollableFrame) -> None:
-        self._tool = ctk.CTkSegmentedButton(
-            tools, values=["Crop", "Brush", "Eraser"], command=self._switch_tool,
-        )
-        self._tool.pack(fill="x", pady=(6, 12))
-        self._tool.set("Crop")
-
-        button = IpaEditor._secondary_button
-        self._tolerance_text = ctk.CTkLabel(tools, text="Trim tolerance: 20", text_color=MUTED)
-        self._tolerance_text.pack(anchor="w")
-        self._tolerance = ctk.CTkSlider(tools, from_=0, to=100, number_of_steps=100, command=self._preview_trim)
-        self._tolerance.set(20)
-        self._tolerance.pack(fill="x", pady=(0, 8))
-        button(tools, "Auto-Trim to Square", self._auto_trim).pack(fill="x")
-        button(tools, "Rotate 90°", lambda: self._transform(Image.Transpose.ROTATE_270)).pack(fill="x", pady=6)
-        flips = ctk.CTkFrame(tools, fg_color="transparent")
-        flips.pack(fill="x", pady=(0, 12))
-        button(flips, "Flip H", lambda: self._transform(Image.Transpose.FLIP_LEFT_RIGHT)).pack(
-            side="left", fill="x", expand=True, padx=(0, 3),
-        )
-        button(flips, "Flip V", lambda: self._transform(Image.Transpose.FLIP_TOP_BOTTOM)).pack(
-            side="left", fill="x", expand=True, padx=(3, 0),
-        )
-
-        self._size_text = ctk.CTkLabel(tools, text="Brush size: 24 px", text_color=MUTED)
-        self._size_text.pack(anchor="w")
-        self._brush_size = ctk.CTkSlider(
-            tools, from_=1, to=100, number_of_steps=99,
-            command=lambda value: self._size_text.configure(text=f"Brush size: {round(value)} px"),
-        )
-        self._brush_size.set(24)
-        self._brush_size.pack(fill="x", pady=(0, 8))
-        ink = ctk.CTkFrame(tools, fg_color="transparent")
-        ink.pack(fill="x", pady=(0, 10))
-        button(ink, "Brush Color…", self._choose_brush_color).pack(side="left", fill="x", expand=True)
-        self._ink_swatch = ctk.CTkFrame(ink, width=24, height=24, fg_color=self._brush_color, corner_radius=5)
-        self._ink_swatch.pack(side="right", padx=(8, 0))
-
-        self._background_text = ctk.CTkLabel(tools, text_color=MUTED)
-        self._background_text.pack(anchor="w")
-        fill = ctk.CTkFrame(tools, fg_color="transparent")
-        fill.pack(fill="x", pady=(0, 6))
-        button(fill, "White", lambda: self._set_background("#ffffff")).pack(side="left", fill="x", expand=True)
-        button(fill, "Black", lambda: self._set_background("#000000")).pack(
-            side="left", fill="x", expand=True, padx=4,
-        )
-        button(fill, "Custom…", self._choose_background).pack(side="left", fill="x", expand=True)
-        self._update_background_text()
-
-    def _build_actions(self) -> None:
-        footer = ctk.CTkFrame(self, fg_color="transparent")
-        footer.grid(row=1, column=0, columnspan=2, sticky="ew", padx=14, pady=(0, 14))
-        self._status = ctk.CTkLabel(footer, text_color=MUTED, justify="left", anchor="w", wraplength=275)
-        self._status.pack(side="left", fill="x", expand=True)
-        ctk.CTkButton(footer, text="Apply Icon", command=self._apply, width=104).pack(side="right")
-        button = IpaEditor._secondary_button
-        button(footer, "Cancel", self.destroy).pack(side="right", padx=(0, 8))
-        button(footer, "Reset", self._reset).pack(side="right", padx=(0, 8))
-        self._undo_button = button(footer, "Undo", self._undo)
-        self._undo_button.configure(state="disabled")
-        self._undo_button.pack(side="right", padx=(0, 8))
-
-    def _schedule_redraw(self) -> None:
-        if self._redraw_id is None:
-            self._redraw_id = self.after_idle(self._redraw)
-
-    def _redraw(self) -> None:
-        self._redraw_id = None
-        available_w = max(1, self._canvas.winfo_width() - 24)
-        available_h = max(1, self._canvas.winfo_height() - 24)
-        scale = min(available_w / self._image.width, available_h / self._image.height)
-        width = max(1, round(self._image.width * scale))
-        height = max(1, round(self._image.height * scale))
-        x = (self._canvas.winfo_width() - width) // 2
-        y = (self._canvas.winfo_height() - height) // 2
-        self._view = (x, y, width, height)
-        resized = self._image.resize((width, height), Image.Resampling.BILINEAR)
-        self._photo = ImageTk.PhotoImage(_flatten(resized, self._background), master=self._canvas)
-        self._canvas.coords(self._canvas_image, x, y)
-        self._canvas.itemconfigure(self._canvas_image, image=self._photo)
-        self._draw_selection()
-
-    def _update_status(self) -> None:
-        width, height = self._image.size
-        instructions = {
-            "Crop": "Drag to crop",
-            "Brush": "Drag to paint",
-            "Eraser": "Drag to reveal the background",
-        }
-        self._status.configure(text=f"{width} × {height} · {instructions[self._tool.get()]}")
-
-    def _switch_tool(self, _mode: str) -> None:
-        self._trim_box = None
-        self._draw_selection()
-        self._update_status()
-
-    def _image_point(self, event: Event) -> tuple[int, int]:
-        x, y, width, height = self._view
-        image_x = (event.x - x) * self._image.width // width
-        image_y = (event.y - y) * self._image.height // height
-        return (
-            min(self._image.width - 1, max(0, image_x)),
-            min(self._image.height - 1, max(0, image_y)),
-        )
-
-    def _pointer_down(self, event: Event) -> None:
-        x, y, width, height = self._view
-        if not (x <= event.x < x + width and y <= event.y < y + height):
+            self.status.setText("Wait for the current operation to finish.")
+            event.ignore()
             return
-        self._trim_box = None
-        point = self._image_point(event)
-        self._start = self._last_point = point
-        if self._tool.get() == "Crop":
-            self._draw_selection()
-        else:
-            self._remember()
-            self._stroke(point, point)
+        self._cleanup_temp()
+        super().closeEvent(event)
 
-    def _pointer_move(self, event: Event) -> None:
-        if self._last_point is None:
-            return
-        point = self._image_point(event)
-        previous, self._last_point = self._last_point, point
-        if self._tool.get() == "Crop":
-            self._draw_selection()
-        elif point != previous:
-            self._stroke(previous, point)
-
-    def _pointer_up(self, event: Event) -> None:
-        if self._start is None:
-            return
-        self._pointer_move(event)
-        box = self._drag_box()
-        self._start = self._last_point = None
-        if self._tool.get() == "Crop" and box is not None:
-            left, top, right, bottom = box
-            if right - left > 1 and bottom - top > 1:
-                self._replace_image(self._image.crop(box))
-        self._draw_selection()
-
-    def _drag_box(self) -> tuple[int, int, int, int] | None:
-        if self._start is None or self._last_point is None:
-            return None
-        x1, y1 = self._start
-        x2, y2 = self._last_point
-        return min(x1, x2), min(y1, y2), max(x1, x2) + 1, max(y1, y2) + 1
-
-    def _draw_selection(self) -> None:
-        self._canvas.delete("selection")
-        box = self._drag_box() if self._tool.get() == "Crop" and self._start is not None else self._trim_box
-        if box is None:
-            return
-        x1, y1, x2, y2 = box
-        x, y, width, height = self._view
-        sx, sy = width / self._image.width, height / self._image.height
-        self._canvas.create_rectangle(
-            x + x1 * sx, y + y1 * sy, x + x2 * sx, y + y2 * sy,
-            outline="#3B83FF", dash=(5, 3), width=2, tags="selection",
-        )
-
-    def _stroke(self, start: tuple[int, int], point: tuple[int, int]) -> None:
-        size = max(1, round(self._brush_size.get() * max(self._image.size) / OUTPUT_ICON_SIZE))
-        fill = (0, 0, 0, 0) if self._tool.get() == "Eraser" else self._brush_color
-        draw = ImageDraw.Draw(self._image)
-        draw.line((start, point), fill=fill, width=size)
-        x, y = point
-        radius = size // 2
-        draw.ellipse((x - radius, y - radius, x - radius + size - 1, y - radius + size - 1), fill=fill)
-        self._schedule_redraw()
-
-    def _preview_trim(self, tolerance: float) -> None:
-        value = round(tolerance)
-        self._tolerance_text.configure(text=f"Trim tolerance: {value}")
-        self._trim_box = _trim_bounds(self._image, value)
-        self._draw_selection()
-
-    def _auto_trim(self) -> None:
-        box = _trim_bounds(self._image, round(self._tolerance.get()))
-        self._replace_image(_square_with_padding(self._image.crop(box)))
-
-    def _transform(self, method: Image.Transpose) -> None:
-        self._replace_image(self._image.transpose(method))
-
-    def _choose_brush_color(self) -> None:
-        _, color = colorchooser.askcolor(self._brush_color, parent=self, title="Brush color")
-        if color:
-            self._brush_color = color
-            self._ink_swatch.configure(fg_color=color)
-
-    def _choose_background(self) -> None:
-        _, color = colorchooser.askcolor(self._background, parent=self, title="Background fill color")
-        if color:
-            self._set_background(color)
-
-    def _set_background(self, color: str) -> None:
-        if color != self._background:
-            self._remember()
-            self._background = color
-            self._update_background_text()
-            self._schedule_redraw()
-
-    def _update_background_text(self) -> None:
-        self._background_text.configure(text=f"Background fill: {self._background.upper()}")
-
-    def _remember(self) -> None:
-        self._history.append((self._image.copy(), self._background))
-        if len(self._history) > UNDO_LIMIT:
-            del self._history[0]
-        self._undo_button.configure(state="normal")
-
-    def _undo(self) -> None:
-        if not self._history:
-            return
-        self._image, self._background = self._history.pop()
-        self._undo_button.configure(state="normal" if self._history else "disabled")
-        self._image_changed()
-
-    def _reset(self) -> None:
-        self._remember()
-        self._image = self._original.copy()
-        self._background = "#ffffff"
-        self._image_changed()
-
-    def _replace_image(self, image: Image.Image) -> None:
-        self._remember()
-        self._image = image
-        self._image_changed()
-
-    def _image_changed(self) -> None:
-        self._start = self._last_point = None
-        self._trim_box = None
-        self._update_background_text()
-        self._update_status()
-        self._schedule_redraw()
-
-    def _apply(self) -> None:
-        square = _square_with_padding(self._image)
-        icon = _flatten(square, self._background).resize((OUTPUT_ICON_SIZE,) * 2, Image.Resampling.LANCZOS)
-        if self._on_apply(self, icon):
-            self.destroy()
-
-    def destroy(self) -> None:
-        if self._redraw_id is not None:
-            self.after_cancel(self._redraw_id)
-        super().destroy()
+    def _cleanup_temp(self) -> None:
+        if self._icon_temp is not None:
+            self._icon_temp.cleanup()
+            self._icon_temp = None
 
 
-def main() -> None:
-    ctk.set_appearance_mode("Dark")
-    IpaEditor().mainloop()
+def main() -> int:
+    app = QApplication(sys.argv)
+    app.setApplicationName("iOS Cloak")
+    window = IpaEditor()
+    window.show()
+    try:
+        return app.exec()
+    finally:
+        window._cleanup_temp()
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

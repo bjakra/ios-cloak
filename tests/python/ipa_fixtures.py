@@ -11,6 +11,7 @@ import datetime as _dt
 import io
 import plistlib
 import stat
+import struct
 import sys
 import zipfile
 from pathlib import Path
@@ -27,7 +28,48 @@ EXEC_MODE = stat.S_IFREG | 0o755
 FILE_MODE = stat.S_IFREG | 0o644
 DIR_MODE = stat.S_IFDIR | 0o755
 
-MACHO = b"\xcf\xfa\xed\xfe" + bytes(range(256)) * 8
+LC_SEGMENT_64 = 0x19
+LC_ENCRYPTION_INFO = 0x21
+LC_ENCRYPTION_INFO_64 = 0x2C
+
+
+def make_macho(cryptid: int | None = None, *, is64: bool = True, big_endian: bool = False) -> bytes:
+    """Minimal Mach-O executable, optionally with an LC_ENCRYPTION_INFO(_64) command."""
+    e = ">" if big_endian else "<"
+    commands = [struct.pack(e + "II", LC_SEGMENT_64, 72) + b"\x00" * 64]
+    if cryptid is not None:
+        if is64:
+            commands.append(struct.pack(e + "IIIIII", LC_ENCRYPTION_INFO_64, 24, 0x4000, 0x8000, cryptid, 0))
+        else:
+            commands.append(struct.pack(e + "IIIII", LC_ENCRYPTION_INFO, 20, 0x1000, 0x2000, cryptid))
+    body = b"".join(commands)
+    magic = 0xFEEDFACF if is64 else 0xFEEDFACE
+    header = struct.pack(e + "IiiIIII", magic, 0x0100000C, 0, 2, len(commands), len(body), 0)
+    if is64:
+        header += b"\x00" * 4
+    return header + body + bytes(range(256)) * 8
+
+
+def make_fat(slices: list[bytes], *, fat64: bool = False, align: int = 0x4000) -> bytes:
+    """Fat/universal Mach-O wrapping ``slices`` at ``align``-aligned offsets."""
+    header = struct.pack(">II", 0xCAFEBABF if fat64 else 0xCAFEBABE, len(slices))
+    arch_size = 32 if fat64 else 20
+    offset = align
+    archs, payload = b"", b""
+    for data in slices:
+        if fat64:
+            archs += struct.pack(">iiQQII", 0x0100000C, 0, offset, len(data), 14, 0)
+        else:
+            archs += struct.pack(">iiIII", 0x0100000C, 0, offset, len(data), 14)
+        padded = data + b"\x00" * (-len(data) % align)
+        payload += padded
+        offset += len(padded)
+    head = header + archs
+    assert len(head) <= align and len(archs) == arch_size * len(slices)
+    return head + b"\x00" * (align - len(head)) + payload
+
+
+MACHO = make_macho()
 ASSETS_CAR = b"BOMStore" + bytes(reversed(range(256))) * 16
 
 FR_STRINGS = (
@@ -110,6 +152,7 @@ def build_ipa(
     assets_car: bool = True,
     code_signature: bool = True,
     loose_icon: bytes | None = None,
+    executable: bytes = MACHO,
     create_system: int = 3,
     dir_entries: bool = True,
     extra: dict[str, bytes] | None = None,
@@ -130,7 +173,7 @@ def build_ipa(
     d("Payload/")
     d(APP)
     f(APP + "Info.plist", plistlib.dumps(info or main_info(), fmt=info_format))
-    f(APP + "Chess", MACHO, EXEC_MODE)
+    f(APP + "Chess", executable, EXEC_MODE)
     f(APP + "PkgInfo", b"APPL????")
     f(APP + "embedded.mobileprovision", b"fake-provision")
     if assets_car:

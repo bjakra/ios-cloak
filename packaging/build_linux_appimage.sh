@@ -1,10 +1,12 @@
 #!/usr/bin/env bash
 # Build dist/iOS-Cloak-linux-x86_64.AppImage: a portable desktop GUI that
-# needs no Python, tkinter, Pillow or CustomTkinter on the user's machine.
+# needs no Python, PySide6/Qt or Pillow on the user's machine.
 #
 # Requirements on the build machine:
-#   * x86_64 Linux with Python 3.10+ that includes tkinter
-#     (Debian/Ubuntu: sudo apt install python3-tk python3-venv)
+#   * x86_64 Linux with Python 3.10+ (Debian/Ubuntu: sudo apt install python3-venv)
+#   * the X11/xcb libraries Qt's platform plugins link against, so PyInstaller
+#     can bundle them (Debian/Ubuntu: see the apt list in
+#     .github/workflows/release.yml, e.g. libxcb-cursor0 libxkbcommon-x11-0)
 #   * network access, to pip-install PyInstaller and the app dependencies and,
 #     if it is not on PATH, to download appimagetool
 #
@@ -49,12 +51,10 @@ die() { printf '\033[1;31merror:\033[0m %s\n' "$*" >&2; exit 1; }
 [[ -f "$REPO_ROOT/python/requirements.txt" ]] || die "missing python/requirements.txt"
 command -v "$PYTHON" >/dev/null 2>&1 || die "python interpreter '$PYTHON' not found"
 
-"$PYTHON" - <<'PY' || die "Python 3.10+ with tkinter is required (Debian/Ubuntu: sudo apt install python3-tk)"
+"$PYTHON" - <<'PY' || die "Python 3.10+ is required"
 import sys
 if sys.version_info < (3, 10):
     raise SystemExit(f"Python {sys.version.split()[0]} is too old")
-import tkinter
-tkinter.Tcl()  # make sure the Tcl runtime actually loads
 PY
 
 mkdir -p "$BUILD_DIR" "$DIST_DIR"
@@ -79,8 +79,9 @@ log "Installing build dependencies"
     -r "$REPO_ROOT/python/requirements.txt" "$PYINSTALLER_REQ"
 
 log "Checking that the GUI imports cleanly"
-PYTHONPATH="$REPO_ROOT/python" "$PY" -c \
-    "import tkinter, customtkinter, PIL.ImageTk, ios_cloak.gui, ios_cloak.core"
+PYTHONPATH="$REPO_ROOT/python" QT_QPA_PLATFORM=offscreen "$PY" -c \
+    "import PySide6.QtWidgets, PIL.Image, ios_cloak.core, ios_cloak.appstore, ios_cloak.gui" \
+    || die "the GUI failed to import (is python/ios_cloak/gui.py a PySide6 app?)"
 
 # --------------------------------------------------------------------------- #
 # PyInstaller (onedir; the AppImage squashfs provides the compression)
@@ -125,7 +126,7 @@ Comment=Rename, re-identify and re-icon iOS .ipa files for side-by-side sideload
 Exec=$APP_NAME %f
 Icon=$APP_ID
 Terminal=false
-Categories=Utility;Development;
+Categories=Utility;
 Keywords=ios;ipa;sideload;bundle;icon;
 StartupWMClass=$APP_NAME
 DESKTOP

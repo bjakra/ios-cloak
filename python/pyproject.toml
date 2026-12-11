@@ -9,9 +9,9 @@ description = "Edit iOS .ipa files: app name, bundle identifier, app icon and co
 requires-python = ">=3.10"
 dependencies = [
     "Pillow>=10.0",
-    "customtkinter>=5.2",
+    "PySide6>=6.7",
 ]
-keywords = ["ios", "ipa", "sideload", "bundle-identifier", "plist"]
+keywords = ["ios", "ipa", "sideload", "bundle-identifier", "plist", "app-store"]
 classifiers = [
     "Programming Language :: Python :: 3",
     "Operating System :: OS Independent",

@@ -535,11 +535,206 @@ function findIconCandidates(entries, appDir, info) {
 }
 
 /* ------------------------------------------------------------------ */
+/* iTunesArtwork fallback                                              */
+/* ------------------------------------------------------------------ */
+
+/** ZIP-root artwork files written by iTunes / App Store downloads, in priority order. */
+const ITUNES_ARTWORK_NAMES = ['itunesartwork@2x', 'itunesartwork', 'itunesartwork.png'];
+
+/** ZIP-root iTunesArtwork entries (case-insensitive), best first. */
+function findITunesArtwork(entries) {
+  const found = [];
+  for (const e of entries) {
+    if (e.name.includes('/')) continue;
+    const idx = ITUNES_ARTWORK_NAMES.indexOf(e.name.toLowerCase());
+    if (idx >= 0) found.push([idx, e]);
+  }
+  return found.sort((a, b) => a[0] - b[0]).map(([, e]) => e);
+}
+
+/** 'png' | 'jpeg' | null from magic bytes. */
+export function sniffImageKind(bytes) {
+  if (bytes.length >= 8 && bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47) return 'png';
+  if (bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) return 'jpeg';
+  return null;
+}
+
+/** Image bytes -> displayable data URL (PNG normalised from CgBI; JPEG as-is), or null. */
+async function imageDataUrl(bytes, zipLib) {
+  const kind = sniffImageKind(bytes);
+  if (kind === 'png') {
+    const png = await normalizePng(bytes, zipLib);
+    return png ? 'data:image/png;base64,' + bytesToBase64(png) : null;
+  }
+  if (kind === 'jpeg') return 'data:image/jpeg;base64,' + bytesToBase64(bytes);
+  return null;
+}
+
+/* ------------------------------------------------------------------ */
+/* FairPlay encryption detection                                       */
+/* ------------------------------------------------------------------ */
+
+const MH_MAGIC = 0xfeedface;
+const MH_MAGIC_64 = 0xfeedfacf;
+const FAT_MAGIC = 0xcafebabe;
+const FAT_MAGIC_64 = 0xcafebabf;
+const LC_ENCRYPTION_INFO = 0x21;
+const LC_ENCRYPTION_INFO_64 = 0x2c;
+const MAX_FAT_ARCHS = 64;
+const MAX_SIZEOFCMDS = 16 * 1024 * 1024;
+
+const dview = (b) => new DataView(b.buffer, b.byteOffset, b.byteLength);
+
+/**
+ * Returns a function giving (at least, if available) the first n bytes of an
+ * entry's uncompressed data. Deflated entries are inflated incrementally when the
+ * zipLib offers fflate's streaming `Inflate`, so only the Mach-O header region of
+ * a (possibly huge) executable is decompressed.
+ */
+function makePrefixReader(bytes, entry, zipLib) {
+  if (entry.flags & 0x0001) return null;
+  const raw = rawData(bytes, entry);
+  if (entry.method === 0) return (n) => raw.subarray(0, Math.min(n, raw.length));
+  if (entry.method !== 8) return null;
+  if (typeof zipLib.Inflate !== 'function') {
+    let full = null;
+    return (n) => {
+      if (!full) full = readEntry(bytes, entry, zipLib);
+      return full.subarray(0, Math.min(n, full.length));
+    };
+  }
+  const chunks = [];
+  let have = 0;
+  let pos = 0;
+  let done = false;
+  let joined = new Uint8Array(0);
+  const inflater = new zipLib.Inflate();
+  inflater.ondata = (chunk, final) => {
+    if (chunk && chunk.length) {
+      chunks.push(chunk.slice());
+      have += chunk.length;
+    }
+    if (final) done = true;
+  };
+  const STEP = 64 * 1024;
+  return (n) => {
+    while (have < n && !done && pos < raw.length) {
+      const end = Math.min(raw.length, pos + STEP);
+      inflater.push(raw.subarray(pos, end), end === raw.length);
+      pos = end;
+    }
+    if (joined.length !== have) {
+      joined = concatBytes(chunks);
+      chunks.length = 0;
+      chunks.push(joined);
+    }
+    return joined.subarray(0, Math.min(n, joined.length));
+  };
+}
+
+function u64be(dv, pos, little) {
+  const a = dv.getUint32(pos, little);
+  const b = dv.getUint32(pos + 4, little);
+  return little ? a + b * 0x100000000 : a * 0x100000000 + b;
+}
+
+function machSliceEncrypted(get, base) {
+  const head = get(base + 32);
+  if (head.length < base + 28) return false;
+  const dv = dview(head);
+  let little;
+  let is64;
+  const mLe = dv.getUint32(base, true);
+  const mBe = dv.getUint32(base, false);
+  if (mLe === MH_MAGIC || mLe === MH_MAGIC_64) {
+    little = true;
+    is64 = mLe === MH_MAGIC_64;
+  } else if (mBe === MH_MAGIC || mBe === MH_MAGIC_64) {
+    little = false;
+    is64 = mBe === MH_MAGIC_64;
+  } else {
+    return false;
+  }
+  const ncmds = dv.getUint32(base + 16, little);
+  const sizeofcmds = dv.getUint32(base + 20, little);
+  if (sizeofcmds > MAX_SIZEOFCMDS) return false;
+  const hsize = is64 ? 32 : 28;
+  const all = get(base + hsize + sizeofcmds);
+  const av = dview(all);
+  const end = Math.min(all.length, base + hsize + sizeofcmds);
+  let p = base + hsize;
+  for (let i = 0; i < ncmds && p + 8 <= end; i++) {
+    const cmd = av.getUint32(p, little);
+    const size = av.getUint32(p + 4, little);
+    if ((cmd === LC_ENCRYPTION_INFO || cmd === LC_ENCRYPTION_INFO_64) && p + 20 <= end) {
+      // encryption_info_command: cmd, cmdsize, cryptoff, cryptsize, cryptid
+      if (av.getUint32(p + 16, little) !== 0) return true;
+    }
+    if (size < 8) break;
+    p += size;
+  }
+  return false;
+}
+
+/**
+ * True if a Mach-O (thin or Fat/Universal) has a non-zero `cryptid` in an
+ * LC_ENCRYPTION_INFO(_64) load command, i.e. it is FairPlay-encrypted.
+ * @param {Uint8Array | ((n: number) => Uint8Array)} source the binary, or a prefix getter
+ */
+export function isMachOEncrypted(source) {
+  const get = typeof source === 'function' ? source : (n) => source.subarray(0, Math.min(n, source.length));
+  const head = get(8);
+  if (head.length < 8) return false;
+  const dv = dview(head);
+  const be = dv.getUint32(0, false);
+  const le = dv.getUint32(0, true);
+  const fatBe = be === FAT_MAGIC || be === FAT_MAGIC_64;
+  const fatLe = le === FAT_MAGIC || le === FAT_MAGIC_64; // 0xBEBAFECA byte order
+  if (fatBe || fatLe) {
+    const little = !fatBe;
+    const is64 = (little ? le : be) === FAT_MAGIC_64;
+    const n = dv.getUint32(4, little);
+    if (n === 0 || n > MAX_FAT_ARCHS) return false;
+    const entSize = is64 ? 32 : 20;
+    const table = get(8 + n * entSize);
+    if (table.length < 8 + n * entSize) return false;
+    const tv = dview(table);
+    for (let i = 0; i < n; i++) {
+      const off = 8 + i * entSize;
+      const sliceOffset = is64 ? u64be(tv, off + 8, little) : tv.getUint32(off + 8, little);
+      if (machSliceEncrypted(get, sliceOffset)) return true;
+    }
+    return false;
+  }
+  return machSliceEncrypted(get, 0);
+}
+
+/** SC_Info/*.sinf present, or the main executable has cryptid != 0. */
+function detectEncryption(bytes, entries, appDir, info, zipLib) {
+  const sinfRe = /^SC_Info\/[^/]+\.sinf$/i;
+  if (entries.some((e) => e.name.startsWith(appDir) && sinfRe.test(e.name.slice(appDir.length)))) return true;
+  const exe = str(info.CFBundleExecutable);
+  if (!exe) return false;
+  const entry = entries.find((e) => e.name === appDir + exe);
+  if (!entry) return false;
+  try {
+    const reader = makePrefixReader(bytes, entry, zipLib);
+    return reader ? isMachOEncrypted(reader) : false;
+  } catch {
+    return false;
+  }
+}
+
+/* ------------------------------------------------------------------ */
 /* Public API: inspectIpa                                              */
 /* ------------------------------------------------------------------ */
 
 /**
  * Inspect an .ipa ArrayBuffer without modifying it.
+ *
+ * Besides the SPEC §3 fields, returns `isEncrypted` (FairPlay: SC_Info/*.sinf or a
+ * non-zero Mach-O cryptid). `iconDataUrl` falls back to the ZIP-root
+ * iTunesArtwork(@2x) image (PNG or JPEG) when the bundle has no loose PNG icon.
  * @param {ArrayBuffer | Uint8Array | Blob} ipaData
  * @param {{ zipLib?: any }} [deps]
  */
@@ -563,6 +758,17 @@ export async function inspectIpa(ipaData, deps = {}) {
   } catch {
     iconDataUrl = null;
   }
+  if (!iconDataUrl) {
+    // App Store / iTunes downloads keep the store artwork at the ZIP root
+    for (const entry of findITunesArtwork(entries)) {
+      try {
+        iconDataUrl = await imageDataUrl(readEntry(bytes, entry, zipLib), zipLib);
+      } catch {
+        iconDataUrl = null;
+      }
+      if (iconDataUrl) break;
+    }
+  }
 
   return {
     appDir,
@@ -578,6 +784,7 @@ export async function inspectIpa(ipaData, deps = {}) {
     fileSharingEnabled: info.UIFileSharingEnabled === true,
     hasSupportedDevices: Object.prototype.hasOwnProperty.call(info, 'UISupportedDevices'),
     iconDataUrl,
+    isEncrypted: detectEncryption(bytes, entries, appDir, info, zipLib),
   };
 }
 
@@ -668,6 +875,9 @@ export async function patchIpa(ipaData, options = {}, onProgress) {
 
   const oldName = str(info.CFBundleDisplayName) || str(info.CFBundleName);
   const oldBundleId = str(info.CFBundleIdentifier);
+  if (detectEncryption(bytes, entries, appDir, info, zipLib)) {
+    warnings.push('Warning: this app is FairPlay-encrypted (an App Store copy). It will not launch when sideloaded; use a decrypted .ipa.');
+  }
 
   // --- §2.3 Rename -------------------------------------------------------
   if (appName) {
@@ -929,4 +1139,4 @@ export async function patchIpa(ipaData, options = {}, onProgress) {
 }
 
 /* Exposed for tests and advanced callers */
-export const __internals = { readZip, writeZip, readEntry, localInfo, ICON_SPECS };
+export const __internals = { readZip, writeZip, readEntry, localInfo, makePrefixReader, ICON_SPECS };

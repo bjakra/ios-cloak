@@ -13,7 +13,113 @@ export const nodeZipLib = {
   unzlibSync: (d) => u8(zlib.inflateSync(d)),
 };
 
+/**
+ * Streaming variant: adds an fflate-style `Inflate` class (push(chunk, final) / ondata) emulated with
+ * node:zlib's Z_SYNC_FLUSH partial decompression. `stats.pushed` counts compressed bytes consumed.
+ */
+export function makeStreamingZipLib() {
+  const stats = { pushed: 0, instances: 0 };
+  class Inflate {
+    constructor() {
+      stats.instances++;
+      this.input = Buffer.alloc(0);
+      this.emitted = 0;
+      this.ondata = () => {};
+    }
+    push(chunk, final = false) {
+      stats.pushed += chunk.length;
+      this.input = Buffer.concat([this.input, Buffer.from(chunk)]);
+      const out = zlib.inflateRawSync(this.input, { finishFlush: zlib.constants.Z_SYNC_FLUSH });
+      if (out.length > this.emitted || final) {
+        this.ondata(u8(out.subarray(this.emitted)), final);
+        this.emitted = out.length;
+      }
+    }
+  }
+  return { lib: { ...nodeZipLib, Inflate }, stats };
+}
+
 export const enc = (s) => new TextEncoder().encode(s);
+
+/**
+ * Build a thin Mach-O with an optional LC_ENCRYPTION_INFO(_64) command.
+ * @param {{ is64?: boolean, little?: boolean, cryptid?: number | null, pad?: number }} [o]
+ *   cryptid null => no encryption command at all.
+ */
+export function makeMachO({ is64 = true, little = true, cryptid = 0, pad = 256 } = {}) {
+  const cmds = [];
+  const uuid = Buffer.alloc(24); // LC_UUID
+  uuid.writeUInt32LE(0x1b, 0);
+  uuid.writeUInt32LE(24, 4);
+  cmds.push(uuid);
+  if (cryptid !== null) {
+    const size = is64 ? 24 : 20;
+    const c = Buffer.alloc(size);
+    c.writeUInt32LE(is64 ? 0x2c : 0x21, 0);
+    c.writeUInt32LE(size, 4);
+    c.writeUInt32LE(0x4000, 8); // cryptoff
+    c.writeUInt32LE(0x10000, 12); // cryptsize
+    c.writeUInt32LE(cryptid, 16);
+    cmds.push(c);
+  }
+  const body = Buffer.concat(cmds);
+  const hsize = is64 ? 32 : 28;
+  const h = Buffer.alloc(hsize);
+  h.writeUInt32LE(is64 ? 0xfeedfacf : 0xfeedface, 0);
+  h.writeUInt32LE(is64 ? 0x0100000c : 12, 4); // CPU_TYPE_ARM64 / ARM
+  h.writeUInt32LE(2, 12); // MH_EXECUTE
+  h.writeUInt32LE(cmds.length, 16);
+  h.writeUInt32LE(body.length, 20);
+  let out = Buffer.concat([h, body, Buffer.alloc(pad, 0xab)]);
+  if (!little) {
+    // big-endian Mach-O: swap every 32-bit word of header + load commands
+    out = Buffer.from(out);
+    for (let i = 0; i + 4 <= hsize + body.length; i += 4) out.writeUInt32BE(out.readUInt32LE(i), i);
+  }
+  return u8(out);
+}
+
+/**
+ * Wrap Mach-O slices in a Fat/Universal container.
+ * @param {Uint8Array[]} slices
+ * @param {{ swapped?: boolean, fat64?: boolean, align?: number }} [o] swapped => 0xBEBAFECA byte order
+ */
+export function makeFat(slices, { swapped = false, fat64 = false, align = 0x4000 } = {}) {
+  const entSize = fat64 ? 32 : 20;
+  const header = Buffer.alloc(8 + slices.length * entSize);
+  const w32 = (v, off) => (swapped ? header.writeUInt32LE(v >>> 0, off) : header.writeUInt32BE(v >>> 0, off));
+  w32(fat64 ? 0xcafebabf : 0xcafebabe, 0);
+  w32(slices.length, 4);
+  const parts = [];
+  let offset = align;
+  slices.forEach((sl, i) => {
+    const o = 8 + i * entSize;
+    w32(i === 0 ? 12 : 0x0100000c, o);
+    w32(0, o + 4);
+    if (fat64) {
+      // 64-bit offset/size as two 32-bit words in the header's byte order
+      const hiLo = (v) => [Math.floor(v / 2 ** 32), v >>> 0];
+      const [oh, ol] = hiLo(offset);
+      const [sh, sl2] = hiLo(sl.length);
+      if (swapped) {
+        w32(ol, o + 8); w32(oh, o + 12); w32(sl2, o + 16); w32(sh, o + 20);
+      } else {
+        w32(oh, o + 8); w32(ol, o + 12); w32(sh, o + 16); w32(sl2, o + 20);
+      }
+      w32(14, o + 24);
+    } else {
+      w32(offset, o + 8);
+      w32(sl.length, o + 12);
+      w32(14, o + 16);
+    }
+    parts.push({ offset, sl });
+    offset = Math.ceil((offset + sl.length) / align) * align;
+  });
+  const out = new Uint8Array(offset);
+  out.set(header, 0);
+  for (const { offset: off, sl } of parts) out.set(sl, off);
+  return out;
+}
 export const dec = (b) => new TextDecoder().decode(b);
 
 /**
@@ -248,7 +354,7 @@ export const OLD_ID = 'com.example.chess';
 export const APP = 'Payload/Chess.app/';
 
 /** Build a realistic fixture .ipa. */
-export function buildFixtureIpa({ infoFormat = 'binary', infoOverrides = {}, extraFiles = [], execUnix = true } = {}) {
+export function buildFixtureIpa({ infoFormat = 'binary', infoOverrides = {}, extraFiles = [], execUnix = true, exec: execOverride, execMethod = 0, omit = [] } = {}) {
   const info = {
     CFBundleDevelopmentRegion: 'en',
     CFBundleDisplayName: 'Chess',
@@ -293,7 +399,7 @@ export function buildFixtureIpa({ infoFormat = 'binary', infoOverrides = {}, ext
     { name: 'Payload/', dir: true },
     { name: APP, dir: true },
     { name: APP + 'Info.plist', data: plist(info) },
-    { name: APP + 'Chess', data: exec, mode: 0o100755, method: 0, unix: execUnix },
+    { name: APP + 'Chess', data: execOverride || exec, mode: 0o100755, method: execMethod, unix: execUnix },
     { name: APP + 'Assets.car', data: assetsCar, descriptor: true },
     { name: APP + 'AppIcon60x60@2x.png', data: oldIcon, method: 0 },
     { name: APP + 'en.lproj/InfoPlist.strings', data: enStrings },
@@ -312,6 +418,6 @@ export function buildFixtureIpa({ infoFormat = 'binary', infoOverrides = {}, ext
     { name: APP + 'Watch/ChessWatch.app/Info.plist', data: plist({ CFBundleIdentifier: OLD_ID + '.watchkitapp', WKCompanionAppBundleIdentifier: OLD_ID, WKWatchKitApp: true }) },
     { name: APP + 'Watch/ChessWatch.app/PlugIns/ChessWatch Extension.appex/Info.plist', data: plist({ CFBundleIdentifier: OLD_ID + '.watchkitapp.watchkitextension', NSExtension: { NSExtensionAttributes: { WKAppBundleIdentifier: OLD_ID + '.watchkitapp' }, NSExtensionPointIdentifier: 'com.apple.watchkit' } }) },
     ...extraFiles,
-  ];
+  ].filter((f) => !omit.includes(f.name));
   return { bytes: makeZip(files), info, files };
 }

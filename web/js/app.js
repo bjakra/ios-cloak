@@ -6,6 +6,7 @@
  */
 import { inspectIpa, patchIpa } from './ipa-patcher.js';
 import { openIconEditor } from './icon-editor.js';
+import { searchAppStore, fetchAppStoreIcon } from './appstore.js';
 
 /* -------------------------------------------------------------------------- */
 /* DOM                                                                        */
@@ -39,6 +40,8 @@ const el = {
   metaPlugins: $('#meta-plugins'),
   metaWatch: $('#meta-watch'),
   metaBadges: $('#meta-badges'),
+  metaEncrypted: $('#meta-encrypted'),
+  appstoreBtn: $('#appstore-btn'),
 
   installMode: $('#install-mode'),
   previewCaption: $('#preview-caption'),
@@ -77,6 +80,22 @@ const el = {
   tplBundle: $('#tpl-bundle'),
   tplFile: $('#tpl-file'),
   tplClone: $('#tpl-c-clone'),
+  tplTitle: $('#tpl-title'),
+  tplTag: $('#tpl-tag'),
+  tplTags: $('#tpl-tags'),
+  tplLink: $('#tpl-link'),
+  tplBack: $('#tpl-back'),
+
+  searchDialog: $('#search-dialog'),
+  searchForm: $('#search-form'),
+  searchQuery: $('#search-query'),
+  searchCountry: $('#search-country'),
+  searchSubmit: $('#search-submit'),
+  searchClose: $('#search-close'),
+  searchStatus: $('#search-status'),
+  searchStatusText: $('#search-status-text'),
+  searchSpinner: $('#search-spinner'),
+  searchResults: $('#search-results'),
   tplSubClone: $('#tpl-sub-clone'),
 
   optStripExt: $('#opt-strip-ext'),
@@ -132,6 +151,8 @@ const state = {
   iconDims: null,      // { w, h }
   template: null,      // { meta, fileName, iconOk } for the "Copy from another .ipa" dialog
   editingIcon: false,
+  applyingTemplate: false,
+  search: { query: '', country: 'US', results: [], reqId: 0, loading: false },
   resultUrl: null,     // object URL of the patched blob
   resultShareFile: null,
   builtSignature: null,
@@ -369,6 +390,7 @@ async function loadIpa(file) {
     state.meta = meta;
     state.template = null;
     closeTemplateDialog();
+    closeSearchDialog();
     resetResult();
     clearIcon({ silent: true });
     renderMeta();
@@ -423,6 +445,12 @@ function renderMeta() {
   el.metaWatch.textContent = String(m.watchCount ?? 0);
 
   const badges = [];
+  const encrypted = m.isEncrypted === true;
+  if (encrypted) {
+    badges.push(['warn', 'Encrypted (FairPlay)',
+      'The main executable is FairPlay-encrypted (App Store download). Decrypt it before sideloading.']);
+  }
+  el.metaEncrypted.hidden = !encrypted;
   badges.push(m.hasAssetsCar
     ? ['info', 'Assets.car · preserved', 'Compiled asset catalog found. It is kept so in-app graphics keep working.']
     : ['', 'No Assets.car', 'This bundle has no compiled asset catalog.']);
@@ -915,6 +943,7 @@ function setBusy(on) {
   el.ipaInput2.disabled = on;
   el.templateBtn.classList.toggle('is-disabled', on);
   el.templateInput.disabled = on;
+  el.appstoreBtn.disabled = on;
   el.patchBtn.disabled = on;
   updateIconActions();
   el.patchBtnLabel.textContent = on ? 'Building…' : 'Build patched .ipa';
@@ -1058,18 +1087,48 @@ async function shareResult() {
 }
 
 /* -------------------------------------------------------------------------- */
-/* Template copier ("Copy from another .ipa…")                                */
+/* Template copier ("Copy from another .ipa…" / "Search App Store…")          */
 /* -------------------------------------------------------------------------- */
 
 /** Rows in the template dialog. `key` matches the tpl-c-* / tpl-v-* element ids. */
 const TPL_TEXT_KEYS = ['appName', 'bundleId', 'version', 'buildNumber', 'minimumOsVersion'];
 const TPL_KEYS = [...TPL_TEXT_KEYS, 'icon', 'fileSharing'];
-/** Rows ticked by default when available. Bundle ID is opt-in: it changes install behaviour. */
-const TPL_DEFAULT_ON = new Set(['appName', 'icon', 'version', 'buildNumber', 'minimumOsVersion', 'fileSharing']);
+
+/** Which rows each template source can offer, and which are ticked by default. */
+const TPL_SOURCES = {
+  ipa: {
+    keys: TPL_KEYS,
+    // Bundle ID is opt-in everywhere: it changes install behaviour.
+    defaults: new Set(['appName', 'icon', 'version', 'buildNumber', 'minimumOsVersion', 'fileSharing']),
+    noun: 'this .ipa',
+    title: 'Copy from another .ipa',
+  },
+  appstore: {
+    keys: ['appName', 'bundleId', 'icon', 'version', 'minimumOsVersion'],
+    defaults: new Set(['appName', 'icon', 'version']),
+    noun: 'this App Store listing',
+    title: 'Copy from the App Store',
+  },
+};
 
 const tplCheck = (key) => $(`#tpl-c-${key}`);
 const tplValue = (key) => $(`#tpl-v-${key}`);
 const tplRow = (key) => $(`.tpl-row[data-copy="${key}"]`);
+const tplSource = () => TPL_SOURCES[(state.template && state.template.source) || 'ipa'];
+const tplKeys = () => tplSource().keys;
+
+function openDialog(d) {
+  if (typeof d.showModal === 'function') {
+    if (!d.open) d.showModal();
+  } else {
+    d.setAttribute('open', '');
+  }
+}
+
+function closeDialog(d) {
+  if (typeof d.close === 'function' && d.open) d.close();
+  else d.removeAttribute('open');
+}
 
 async function loadTemplate(file) {
   if (!file || !state.meta || state.busy || state.loading) return;
@@ -1095,7 +1154,9 @@ async function loadTemplate(file) {
     if (meta.iconDataUrl) {
       try { await loadImage(meta.iconDataUrl); iconOk = true; } catch { iconOk = false; }
     }
-    state.template = { meta, fileName: file.name, fileSize: file.size, iconOk };
+    // Encrypted (FairPlay) IPAs are perfectly usable as templates: we only read
+    // Info.plist values and loose PNG icons, never the encrypted executable.
+    state.template = { source: 'ipa', meta, fileName: file.name, fileSize: file.size, iconOk };
     renderTemplateDialog();
     openTemplateDialog();
   } catch (err) {
@@ -1112,7 +1173,7 @@ async function loadTemplate(file) {
 /** What the form would hold after copying `key` (text keys only). */
 function templateTargetValue(key) {
   const t = state.template.meta;
-  const v = (t[key] || '').trim();
+  const v = String(t[key] || '').trim();
   if (key === 'bundleId' && v && el.tplClone.checked) return `${v}.clone`;
   return v;
 }
@@ -1121,10 +1182,11 @@ function templateTargetValue(key) {
 function describeTemplateRow(key) {
   const tpl = state.template;
   const t = tpl.meta;
+  const noun = tplSource().noun;
 
   if (TPL_TEXT_KEYS.includes(key)) {
     const target = templateTargetValue(key);
-    if (!target) return { available: false, text: 'Not set in this .ipa' };
+    if (!target) return { available: false, text: `Not set in ${noun}` };
     const current = el[key].value.trim();
     if (target === current) return { available: false, text: `Already “${current}”` };
     if (key === 'bundleId' && !BUNDLE_CHARS_RE.test(target)) {
@@ -1134,6 +1196,11 @@ function describeTemplateRow(key) {
   }
 
   if (key === 'icon') {
+    if (tpl.source === 'appstore') {
+      return tpl.store.artworkUrl || tpl.store.artworkThumbUrl
+        ? { available: true, text: 'Download this app’s App Store artwork as the custom icon' }
+        : { available: false, text: 'This listing has no artwork' };
+    }
     if (!t.iconDataUrl) return { available: false, text: 'No readable icon in this .ipa (it only lives in Assets.car)' };
     if (!tpl.iconOk) return { available: false, text: 'This .ipa’s icon is in a format browsers can’t decode' };
     return { available: true, text: 'Use this .ipa’s icon as the custom icon' };
@@ -1152,21 +1219,61 @@ function describeTemplateRow(key) {
 function renderTemplateDialog() {
   const tpl = state.template;
   const t = tpl.meta;
+  const src = tplSource();
   const name = t.appName || t.executableName || 'Untitled app';
-  paintIcon(el.tplIcon, tpl.iconOk ? t.iconDataUrl : null, name);
+  el.tplTitle.textContent = src.title;
+
+  if (tpl.source === 'appstore') {
+    paintIcon(el.tplIcon, tpl.store.artworkThumbUrl || tpl.store.artworkUrl || null, name);
+    el.tplFile.textContent = [
+      tpl.store.sellerName,
+      t.version && `v${t.version}`,
+      t.minimumOsVersion && `iOS ${t.minimumOsVersion}+`,
+      `${tpl.country} store`,
+    ].filter(Boolean).join(' · ');
+  } else {
+    paintIcon(el.tplIcon, tpl.iconOk ? t.iconDataUrl : null, name);
+    el.tplFile.textContent = [
+      tpl.fileName,
+      formatBytes(tpl.fileSize),
+      t.version && `v${t.version}${t.buildNumber ? ` (${t.buildNumber})` : ''}`,
+      t.minimumOsVersion && `iOS ${t.minimumOsVersion}+`,
+    ].filter(Boolean).join(' · ');
+  }
   el.tplName.textContent = name;
   el.tplBundle.textContent = t.bundleId || 'No bundle identifier';
-  el.tplFile.textContent = [
-    tpl.fileName,
-    formatBytes(tpl.fileSize),
-    t.version && `v${t.version}${t.buildNumber ? ` (${t.buildNumber})` : ''}`,
-    t.minimumOsVersion && `iOS ${t.minimumOsVersion}+`,
-  ].filter(Boolean).join(' · ');
+
+  // Source tag: reassure that encrypted IPAs are fine as templates.
+  let tag = null;
+  if (tpl.source === 'ipa' && t.isEncrypted === true) {
+    tag = ['ok', 'Encrypted — template OK',
+      'This .ipa is FairPlay-encrypted. That only affects the executable — its name, bundle ID, versions and icon can still be copied.'];
+  } else if (tpl.source === 'appstore') {
+    tag = ['', 'App Store', 'Public metadata from Apple’s iTunes Search API'];
+  }
+  el.tplTag.hidden = !tag;
+  if (tag) {
+    el.tplTag.className = tag[0] ? `tag tag--${tag[0]}` : 'tag';
+    el.tplTag.textContent = tag[1];
+    el.tplTag.title = tag[2];
+  }
+  const link = tpl.source === 'appstore' && /^https:\/\//i.test(tpl.store.trackViewUrl || '')
+    ? tpl.store.trackViewUrl : '';
+  el.tplLink.hidden = !link;
+  if (link) el.tplLink.href = link;
+  else el.tplLink.setAttribute('href', '#');
+  el.tplTags.hidden = !tag && !link;
+
+  el.tplBack.hidden = tpl.source !== 'appstore' || !state.search.results.length;
 
   el.tplClone.checked = false;
+  const keys = src.keys;
   for (const key of TPL_KEYS) {
-    const { available } = describeTemplateRow(key);
-    tplCheck(key).checked = available && TPL_DEFAULT_ON.has(key);
+    const row = tplRow(key);
+    const offered = keys.includes(key);
+    row.hidden = !offered;
+    const box = tplCheck(key);
+    box.checked = offered && describeTemplateRow(key).available && src.defaults.has(key);
   }
   refreshTemplateRows();
 }
@@ -1175,7 +1282,7 @@ function refreshTemplateRows() {
   if (!state.template) return;
   let selected = 0;
   let available = 0;
-  for (const key of TPL_KEYS) {
+  for (const key of tplKeys()) {
     const res = describeTemplateRow(key);
     const box = tplCheck(key);
     box.disabled = !res.available;
@@ -1187,44 +1294,85 @@ function refreshTemplateRows() {
   }
   // The ".clone" sub-option only matters when Bundle ID is being copied.
   const bundleOn = tplCheck('bundleId').checked;
-  const hasBundle = Boolean((state.template.meta.bundleId || '').trim());
+  const hasBundle = Boolean(String(state.template.meta.bundleId || '').trim());
   el.tplClone.disabled = !hasBundle;
   el.tplSubClone.classList.toggle('is-disabled', !hasBundle);
   el.tplSubClone.hidden = !hasBundle;
   el.tplSubClone.style.opacity = bundleOn ? '' : '0.6';
 
-  el.tplApply.disabled = selected === 0;
-  el.tplApply.textContent = selected ? `Apply selected (${selected})` : 'Apply selected';
+  if (!state.applyingTemplate) {
+    el.tplApply.disabled = selected === 0;
+    el.tplApply.textContent = selected ? `Apply selected (${selected})` : 'Apply selected';
+  }
   el.tplToggleAll.disabled = available === 0;
   el.tplToggleAll.textContent = selected === available && available > 0 ? 'Select none' : 'Select all';
 }
 
 function openTemplateDialog() {
-  const d = el.tplDialog;
-  if (typeof d.showModal === 'function') {
-    if (!d.open) d.showModal();
-  } else {
-    d.setAttribute('open', '');
-  }
+  openDialog(el.tplDialog);
   // Focus the first actionable checkbox rather than the close button.
-  const first = TPL_KEYS.map(tplCheck).find((c) => !c.disabled) || el.tplCancel;
+  const first = tplKeys().map(tplCheck).find((c) => !c.disabled) || el.tplCancel;
   first.focus({ preventScroll: true });
 }
 
 function closeTemplateDialog() {
-  const d = el.tplDialog;
-  if (typeof d.close === 'function' && d.open) d.close();
-  else d.removeAttribute('open');
+  closeDialog(el.tplDialog);
+}
+
+/** Download the App Store artwork as a File that setIcon() accepts. */
+async function fetchTemplateStoreIcon(tpl) {
+  const { artworkUrl, artworkThumbUrl } = tpl.store;
+  let file = await fetchAppStoreIcon(artworkUrl || artworkThumbUrl, artworkThumbUrl);
+  if (!(file instanceof Blob)) throw new Error('The App Store returned no image.');
+  if (!(file instanceof File) || !isProbablyImage(file)) {
+    file = new File([file], iconFilenameFor(tpl.meta.appName), {
+      type: file.type && file.type.startsWith('image/') ? file.type : 'image/png',
+      lastModified: Date.now(),
+    });
+  }
+  return file;
 }
 
 async function applyTemplate() {
   const tpl = state.template;
-  if (!tpl) return;
-  const picked = TPL_KEYS.filter((key) => {
+  if (!tpl || state.applyingTemplate) return;
+  const picked = tplKeys().filter((key) => {
     const box = tplCheck(key);
     return box.checked && !box.disabled;
   });
   if (!picked.length) return;
+
+  // Resolve the icon first so a slow network fetch keeps the dialog open with feedback.
+  let iconFile = null;
+  let iconError = null;
+  if (picked.includes('icon')) {
+    if (tpl.source === 'appstore') {
+      state.applyingTemplate = true;
+      el.tplApply.disabled = true;
+      el.tplApply.textContent = 'Downloading icon…';
+      el.tplDialog.setAttribute('aria-busy', 'true');
+      try {
+        iconFile = await fetchTemplateStoreIcon(tpl);
+      } catch (err) {
+        iconError = err;
+      } finally {
+        state.applyingTemplate = false;
+        el.tplDialog.removeAttribute('aria-busy');
+      }
+      // The user closed the dialog (= cancel) or switched templates meanwhile.
+      if (state.template !== tpl || !el.tplDialog.open) {
+        refreshTemplateRows();
+        return;
+      }
+    } else {
+      try {
+        const t = tpl.meta;
+        iconFile = dataUrlToFile(t.iconDataUrl, iconFilenameFor(t.appName || t.executableName));
+      } catch (err) {
+        iconError = err;
+      }
+    }
+  }
 
   const flashed = [];
   for (const key of picked) {
@@ -1239,20 +1387,176 @@ async function applyTemplate() {
 
   closeTemplateDialog();
 
-  if (picked.includes('icon')) {
-    try {
-      const t = tpl.meta;
-      const file = dataUrlToFile(t.iconDataUrl, iconFilenameFor(t.appName || t.executableName));
-      await setIcon(file); // also refreshes preview + pending changes
-      flashed.push(el.iconPreviewImg.parentElement);
-    } catch (err) {
-      showError('Couldn’t copy the icon', errorMessage(err));
-    }
+  if (iconFile) {
+    await setIcon(iconFile); // also refreshes preview + pending changes
+    flashed.push(el.iconPreviewImg.parentElement);
   }
 
   onFormChange();
   bumpNewTile();
   flash(...flashed);
+
+  if (iconError) {
+    console.error(iconError);
+    showError('Couldn’t copy the icon',
+      `${errorMessage(iconError)} The other selected fields were copied.`);
+  }
+}
+
+/* -------------------------------------------------------------------------- */
+/* App Store search (./appstore.js)                                           */
+/* -------------------------------------------------------------------------- */
+
+const STORE_COUNTRIES = ['US', 'DE', 'GB', 'FR', 'JP', 'CA', 'AU'];
+const SEARCH_HINT = 'Search by app name, then pick a result to choose what to copy.';
+
+function guessCountry() {
+  const langToCountry = { de: 'DE', fr: 'FR', ja: 'JP' };
+  for (const tag of navigator.languages || [navigator.language || '']) {
+    const [lang, region] = String(tag).split('-');
+    if (region && STORE_COUNTRIES.includes(region.toUpperCase())) return region.toUpperCase();
+    if (langToCountry[lang]) return langToCountry[lang];
+  }
+  return 'US';
+}
+
+function setSearchStatus(text, { loading = false, error = false, compact = false } = {}) {
+  el.searchStatusText.textContent = text;
+  el.searchSpinner.hidden = !loading;
+  el.searchStatus.classList.toggle('is-error', error);
+  el.searchStatus.classList.toggle('is-compact', compact);
+  el.searchStatus.hidden = !text && !loading;
+}
+
+function setSearchLoading(on) {
+  state.search.loading = on;
+  setButtonLoading(el.searchSubmit, on);
+  el.searchSubmit.disabled = on;
+  el.searchResults.setAttribute('aria-busy', String(on));
+}
+
+function openSearchDialog() {
+  if (!state.meta || state.busy) return;
+  if (!state.search.query && !el.searchQuery.value) {
+    // Handy default: look up the app being patched (e.g. to grab its hi-res icon).
+    el.searchQuery.value = state.meta.appName || '';
+  }
+  openDialog(el.searchDialog);
+  el.searchQuery.focus({ preventScroll: true });
+  el.searchQuery.select();
+}
+
+function closeSearchDialog() {
+  closeDialog(el.searchDialog);
+}
+
+async function runSearch() {
+  const query = el.searchQuery.value.trim();
+  const country = el.searchCountry.value;
+  if (!query) {
+    setSearchStatus('Type an app name to search.', { error: true });
+    el.searchQuery.focus();
+    return;
+  }
+  const reqId = ++state.search.reqId;
+  setSearchLoading(true);
+  setSearchStatus(`Searching the ${country} App Store…`, { loading: true });
+  try {
+    const results = await searchAppStore(query, { country, limit: 25 });
+    if (reqId !== state.search.reqId) return; // a newer search superseded this one
+    state.search.query = query;
+    state.search.country = country;
+    state.search.results = Array.isArray(results) ? results.filter((r) => r && typeof r === 'object') : [];
+    renderSearchResults();
+  } catch (err) {
+    if (reqId !== state.search.reqId) return;
+    console.error(err);
+    state.search.results = [];
+    el.searchResults.replaceChildren();
+    setSearchStatus(`Couldn’t reach the App Store: ${errorMessage(err)} Check your connection or content blocker and try again.`, { error: true });
+  } finally {
+    if (reqId === state.search.reqId) setSearchLoading(false);
+  }
+}
+
+function renderSearchResults() {
+  const { results, query, country } = state.search;
+  if (!results.length) {
+    el.searchResults.replaceChildren();
+    setSearchStatus(`No apps found for “${query}” in the ${country} store. Try another spelling or country.`);
+    return;
+  }
+  setSearchStatus(`${plural(results.length, 'result')} in the ${country} store — pick one to choose what to copy.`, { compact: true });
+  el.searchResults.replaceChildren(...results.map((r, i) => {
+    const li = document.createElement('li');
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'sr-item';
+    btn.dataset.index = String(i);
+
+    const name = r.appName || 'Untitled app';
+    const icon = document.createElement('span');
+    icon.className = 'app-icon';
+    icon.setAttribute('aria-hidden', 'true');
+    const img = document.createElement('img');
+    img.alt = '';
+    img.loading = 'lazy';
+    img.decoding = 'async';
+    img.referrerPolicy = 'no-referrer';
+    img.hidden = true;
+    const ph = document.createElement('span');
+    ph.className = 'app-icon__placeholder';
+    icon.append(img, ph);
+    paintIcon(icon, r.artworkThumbUrl || r.artworkUrl || null, name);
+
+    const text = document.createElement('span');
+    text.className = 'sr-item__text';
+    const n = document.createElement('span');
+    n.className = 'sr-item__name';
+    n.textContent = name;
+    const id = document.createElement('span');
+    id.className = 'sr-item__id';
+    id.textContent = r.bundleId || '—';
+    const meta = document.createElement('span');
+    meta.className = 'sr-item__meta';
+    meta.textContent = [r.sellerName, r.version && `v${r.version}`, r.minimumOsVersion && `iOS ${r.minimumOsVersion}+`]
+      .filter(Boolean).join(' · ');
+    text.append(n, id, meta);
+
+    const chev = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    chev.setAttribute('viewBox', '0 0 24 24');
+    chev.setAttribute('class', 'icon sr-item__chev');
+    chev.setAttribute('aria-hidden', 'true');
+    const path = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+    path.setAttribute('d', 'M9 5l7 7-7 7');
+    chev.appendChild(path);
+
+    btn.setAttribute('aria-label', `${name}${r.sellerName ? ` by ${r.sellerName}` : ''}${r.bundleId ? `, ${r.bundleId}` : ''}`);
+    btn.append(icon, text, chev);
+    li.appendChild(btn);
+    return li;
+  }));
+}
+
+function pickSearchResult(index) {
+  const r = state.search.results[index];
+  if (!r) return;
+  state.template = {
+    source: 'appstore',
+    store: r,
+    country: state.search.country,
+    meta: {
+      appName: r.appName || '',
+      bundleId: r.bundleId || '',
+      version: r.version || '',
+      minimumOsVersion: r.minimumOsVersion || '',
+      buildNumber: '',
+      executableName: '',
+    },
+  };
+  closeSearchDialog();
+  renderTemplateDialog();
+  openTemplateDialog();
 }
 
 /* -------------------------------------------------------------------------- */
@@ -1383,7 +1687,7 @@ function init() {
   el.tplClose.addEventListener('click', closeTemplateDialog);
   el.tplCancel.addEventListener('click', closeTemplateDialog);
   el.tplToggleAll.addEventListener('click', () => {
-    const boxes = TPL_KEYS.map(tplCheck).filter((c) => !c.disabled);
+    const boxes = tplKeys().map(tplCheck).filter((c) => !c.disabled);
     const all = boxes.every((c) => c.checked);
     for (const c of boxes) c.checked = !all;
     refreshTemplateRows();
@@ -1391,6 +1695,34 @@ function init() {
   // Click on the dimmed backdrop closes the dialog.
   el.tplDialog.addEventListener('click', (e) => {
     if (e.target === el.tplDialog) closeTemplateDialog();
+  });
+  el.tplBack.addEventListener('click', () => {
+    closeTemplateDialog();
+    openDialog(el.searchDialog);
+    const again = el.searchResults.querySelector('.sr-item');
+    (again || el.searchQuery).focus({ preventScroll: true });
+  });
+
+  // App Store search
+  state.search.country = guessCountry();
+  el.searchCountry.value = state.search.country;
+  setSearchStatus(SEARCH_HINT);
+  el.appstoreBtn.addEventListener('click', openSearchDialog);
+  el.searchForm.addEventListener('submit', (e) => {
+    e.preventDefault();
+    runSearch();
+  });
+  el.searchCountry.addEventListener('change', () => {
+    // Re-run the current search in the newly selected storefront.
+    if (state.search.query && el.searchQuery.value.trim()) runSearch();
+  });
+  el.searchResults.addEventListener('click', (e) => {
+    const item = e.target.closest('.sr-item');
+    if (item) pickSearchResult(Number(item.dataset.index));
+  });
+  el.searchClose.addEventListener('click', closeSearchDialog);
+  el.searchDialog.addEventListener('click', (e) => {
+    if (e.target === el.searchDialog) closeSearchDialog();
   });
 
   el.downloadBtn.addEventListener('click', (e) => {

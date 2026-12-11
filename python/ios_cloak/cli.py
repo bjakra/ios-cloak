@@ -114,7 +114,8 @@ def format_metadata(meta: IpaMetadata) -> str:
         ("Assets.car", yn(meta.has_assets_car)),
         ("File sharing", yn(meta.file_sharing_enabled)),
         ("UISupportedDevices", yn(meta.has_supported_devices)),
-        ("Loose PNG icon", f"{len(meta.icon_bytes)} bytes" if meta.icon_bytes else "none"),
+        ("Encrypted", yn(meta.is_encrypted)),
+        ("Icon", f"{len(meta.icon_bytes)} bytes (PNG)" if meta.icon_bytes else "none"),
     ]
     width = max(len(label) for label, _ in rows) + 1
     return "\n".join(f"{label + ':':<{width}} {value}" for label, value in rows)

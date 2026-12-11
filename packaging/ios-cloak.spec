@@ -1,9 +1,11 @@
 # -*- mode: python ; coding: utf-8 -*-
 """PyInstaller spec for the iOS Cloak desktop GUI (``python/run_gui.py``).
 
-Bundles ``ios_cloak``, CustomTkinter (code + JSON themes/fonts), Pillow and
-tkinter with its Tcl/Tk runtime into a windowed ``iOS-Cloak`` executable, so
-the end user needs no Python installation.
+Bundles ``ios_cloak``, PySide6 (QtCore/QtGui/QtWidgets and the Qt plugins they
+need) and Pillow into a windowed ``iOS-Cloak`` executable, so the end user
+needs no Python installation. Unused heavy Qt modules (WebEngine, Quick/QML,
+Multimedia, 3D, ...) are excluded, and leftover Qt libraries or plugins that
+depend on them are filtered out to keep the AppImage and .exe lean.
 
 Build mode comes from the ``IOS_CLOAK_BUILD_MODE`` environment variable:
 
@@ -18,10 +20,9 @@ Usage (from the repository root)::
 """
 
 import os
+import re
 import sys
 from pathlib import Path
-
-from PyInstaller.utils.hooks import collect_data_files, collect_submodules
 
 APP_NAME = "iOS-Cloak"
 REPO_ROOT = Path(SPECPATH).resolve().parent  # noqa: F821 - injected by PyInstaller
@@ -38,6 +39,94 @@ if BUILD_MODE not in {"onefile", "onedir"}:
 for required in (ENTRY_SCRIPT, PYTHON_DIR / "ios_cloak" / "gui.py"):
     if not required.is_file():
         raise SystemExit(f"Missing build input: {required}")
+
+# --------------------------------------------------------------------------- #
+# Qt trimming
+# --------------------------------------------------------------------------- #
+
+# PySide6 Python modules the GUI never imports. Excluding them stops
+# PyInstaller's hooks from collecting their (large) Qt libraries.
+EXCLUDED_QT_MODULES = [
+    "PySide6.Qt3DAnimation", "PySide6.Qt3DCore", "PySide6.Qt3DExtras",
+    "PySide6.Qt3DInput", "PySide6.Qt3DLogic", "PySide6.Qt3DRender",
+    "PySide6.QtBluetooth", "PySide6.QtCharts", "PySide6.QtDataVisualization",
+    "PySide6.QtDesigner", "PySide6.QtGraphs", "PySide6.QtGraphsWidgets",
+    "PySide6.QtHelp", "PySide6.QtHttpServer", "PySide6.QtLocation",
+    "PySide6.QtMultimedia", "PySide6.QtMultimediaWidgets", "PySide6.QtNfc",
+    "PySide6.QtPdf", "PySide6.QtPdfWidgets", "PySide6.QtPositioning",
+    "PySide6.QtQml", "PySide6.QtQuick", "PySide6.QtQuick3D",
+    "PySide6.QtQuickControls2", "PySide6.QtQuickTest", "PySide6.QtQuickWidgets",
+    "PySide6.QtRemoteObjects", "PySide6.QtScxml", "PySide6.QtSensors",
+    "PySide6.QtSerialBus", "PySide6.QtSerialPort", "PySide6.QtSpatialAudio",
+    "PySide6.QtSql", "PySide6.QtStateMachine", "PySide6.QtTest",
+    "PySide6.QtTextToSpeech", "PySide6.QtUiTools", "PySide6.QtWebChannel",
+    "PySide6.QtWebEngineCore", "PySide6.QtWebEngineQuick", "PySide6.QtWebEngineWidgets",
+    "PySide6.QtWebSockets", "PySide6.QtWebView",
+]
+
+EXCLUDED_PY_MODULES = [
+    # The GUI is Qt-based; keep Tcl/Tk out even if the build Python ships it.
+    "tkinter", "_tkinter", "customtkinter",
+    "pytest", "_pytest", "IPython", "matplotlib", "numpy",
+]
+
+# Qt shared libraries / plugins that only serve the excluded modules but can
+# still be dragged in through plugin dependencies (e.g. the virtual-keyboard
+# input context pulls in QtQuick + QtQml).
+_QT_LIB_DROP = re.compile(
+    r"Qt6(3D\w*|Bluetooth|Charts|DataVisualization|Designer\w*|Graphs\w*|Help|HttpServer|"
+    r"Location|Multimedia\w*|Nfc|Pdf\w*|Positioning\w*|Qml\w*|Quick\w*|RemoteObjects|"
+    r"Scxml|Sensors|SerialBus|SerialPort|ShaderTools|SpatialAudio|Sql|StateMachine\w*|"
+    r"Test|TextToSpeech|VirtualKeyboard\w*|WebChannel|WebEngine\w*|WebSockets|WebView\w*)\b",
+    re.IGNORECASE,
+)
+_QT_PLUGIN_DIR_DROP = {
+    "assetimporters", "designer", "generic_qml", "geometryloaders", "multimedia",
+    "position", "qmllint", "qmltooling", "renderers", "renderplugins", "sceneparsers",
+    "sensors", "sqldrivers", "texttospeech", "webview",
+}
+_QT_FILE_DROP = re.compile(
+    # libqgtk3: the GTK3 platform theme would bundle the build host's GTK
+    # stack, a classic AppImage breakage; Qt falls back to its own dialogs.
+    r"(^|[\\/])(opengl32sw\.dll|(lib)?qpdf\.(dll|so)|(lib)?qtvirtualkeyboardplugin\.(dll|so)|libqgtk3\.so|"
+    r"QtWebEngineProcess(\.exe)?|qtwebengine\w*\.pak)$",
+    re.IGNORECASE,
+)
+
+# The GTK stack the dropped libqgtk3 plugin dragged in from the build host
+# (Linux). Nothing else in the bundle links against these.
+_GTK_STACK_DROP = re.compile(
+    r"^lib(gtk-3|gdk-3|gdk_pixbuf-2\.0|atk-1\.0|atk-bridge-2\.0|atspi|epoxy|glycin-\d+|"
+    r"cairo|cairo-gobject|pixman-1|pango-1\.0|pangocairo-1\.0|pangoft2-1\.0|"
+    r"tinysparql-3\.0|json-glib-1\.0|cloudproviders|seccomp|rsvg-2)\.so"
+)
+
+
+def _keep(dest: str) -> bool:
+    """Whether a collected file (by its destination path) stays in the bundle."""
+    norm = dest.replace("\\", "/")
+    if sys.platform.startswith("linux") and _GTK_STACK_DROP.match(norm.rsplit("/", 1)[-1]):
+        return False
+    if not re.search(r"PySide6/|Qt6", norm):
+        return True  # not Qt: Python, Pillow, ios_cloak, system libs
+    parts = norm.split("/")
+    if "qml" in parts:
+        return False
+    if "plugins" in parts:
+        idx = parts.index("plugins")
+        if idx + 1 < len(parts) and parts[idx + 1] in _QT_PLUGIN_DIR_DROP:
+            return False
+    if "translations" in parts:
+        # Keep only the Qt base catalogs used by standard dialogs.
+        return re.match(r"qt(base)?_[\w-]+\.qm$", parts[-1]) is not None
+    if _QT_FILE_DROP.search(norm):
+        return False
+    return _QT_LIB_DROP.search(parts[-1]) is None
+
+
+# --------------------------------------------------------------------------- #
+# Windows icon
+# --------------------------------------------------------------------------- #
 
 
 def _windows_icon():
@@ -58,38 +147,41 @@ def _windows_icon():
 
 ICON = _windows_icon()
 
-datas = collect_data_files("customtkinter")  # themes/*.json, fonts, icons
+# --------------------------------------------------------------------------- #
+# Analysis
+# --------------------------------------------------------------------------- #
 
-hiddenimports = sorted(
-    set(collect_submodules("customtkinter"))
-    | {
-        # run_gui.py imports these lazily; list them so analysis always finds them.
-        "ios_cloak",
-        "ios_cloak.core",
-        "ios_cloak.cli",
-        "ios_cloak.gui",
-        # Tk integration that PyInstaller can miss through Pillow/CustomTkinter.
-        "PIL.ImageTk",
-        "PIL._tkinter_finder",
-        "tkinter",
-        "tkinter.filedialog",
-        "tkinter.messagebox",
-    }
-)
+hiddenimports = [
+    # run_gui.py imports the GUI lazily; list the package explicitly.
+    "ios_cloak",
+    "ios_cloak.appstore",
+    "ios_cloak.cli",
+    "ios_cloak.core",
+    "ios_cloak.gui",
+    "PySide6.QtCore",
+    "PySide6.QtGui",
+    "PySide6.QtWidgets",
+]
 
 a = Analysis(  # noqa: F821
     [str(ENTRY_SCRIPT)],
     pathex=[str(PYTHON_DIR)],
     binaries=[],
-    datas=datas,
+    datas=[],
     hiddenimports=hiddenimports,
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
-    excludes=["pytest", "_pytest", "IPython", "matplotlib", "numpy"],
+    excludes=EXCLUDED_QT_MODULES + EXCLUDED_PY_MODULES,
     noarchive=False,
     optimize=0,
 )
+
+_before = len(a.binaries) + len(a.datas)
+a.binaries = [entry for entry in a.binaries if _keep(entry[0])]
+a.datas = [entry for entry in a.datas if _keep(entry[0])]
+print(f"ios-cloak.spec: trimmed {_before - len(a.binaries) - len(a.datas)} unused Qt/GTK files")
+
 pyz = PYZ(a.pure)  # noqa: F821
 
 common_exe_options = dict(

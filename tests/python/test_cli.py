@@ -50,6 +50,7 @@ class CliTests(unittest.TestCase):
         self.assertIn("1.2.3 (45)", out)
         self.assertRegex(out, r"App extensions:\s+2")
         self.assertRegex(out, r"Watch apps:\s+1")
+        self.assertRegex(out, r"Encrypted:\s+no")
 
     def test_inspect_json(self):
         code, out, _ = self.run_cli(self.src, "--inspect", "--json")
@@ -59,6 +60,15 @@ class CliTests(unittest.TestCase):
         self.assertEqual(data["plugins_count"], 2)
         self.assertIs(data["has_assets_car"], True)
         self.assertIs(data["has_icon"], False)
+        self.assertIs(data["is_encrypted"], False)
+
+    def test_inspect_reports_encrypted(self):
+        enc = fx.build_ipa(self.tmp / "Enc.ipa", executable=fx.make_macho(cryptid=1))
+        code, out, _ = self.run_cli(enc, "--inspect")
+        self.assertEqual(code, 0)
+        self.assertRegex(out, r"Encrypted:\s+yes")
+        code, out, _ = self.run_cli(enc, "--inspect", "--json")
+        self.assertIs(json.loads(out)["is_encrypted"], True)
 
     def test_inspect_with_patch_options_is_error(self):
         code, _, err = self.run_cli(self.src, "--inspect", "--name", "X")

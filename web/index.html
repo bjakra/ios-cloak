@@ -137,12 +137,26 @@
 
           <div class="badges" id="meta-badges" role="group" aria-label="Bundle features"></div>
 
+          <div class="banner banner--warn meta-warning" id="meta-encrypted" role="note" hidden>
+            <svg class="icon banner__icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V8a4 4 0 018 0v3"/></svg>
+            <div class="banner__body">
+              <strong class="banner__title">This .ipa is still FairPlay-encrypted</strong>
+              <p class="banner__text">It looks like an App Store download. You can still patch it, but encrypted apps usually can’t be sideloaded (they won’t install or will crash on launch) unless you decrypt them first. Encrypted IPAs work fine as templates for “Copy from another .ipa…”.</p>
+            </div>
+          </div>
+
+          <div class="template-actions">
           <label class="btn btn--soft template-btn" id="template-btn" for="template-input" title="Load a second .ipa and copy its name, bundle ID, icon, version or options into this one">
             <input class="visually-hidden" type="file" id="template-input" accept=".ipa,application/octet-stream,application/x-ios-app,application/zip">
             <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="8" y="8" width="12" height="12" rx="3"/><path d="M16 8V6a2 2 0 00-2-2H6a2 2 0 00-2 2v8a2 2 0 002 2h2"/></svg>
             <span class="spinner" hidden></span>
             <span>Copy from another .ipa…</span>
           </label>
+          <button type="button" class="btn btn--soft template-btn" id="appstore-btn" title="Find an app on the App Store and copy its name, bundle ID, icon or version">
+            <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5"/><path d="M15.5 15.5L20 20"/></svg>
+            <span>Search App Store…</span>
+          </button>
+          </div>
         </article>
 
         <!-- Home screen preview -->
@@ -408,6 +422,10 @@
             <p class="meta-head__name" id="tpl-name">—</p>
             <p class="meta-head__id mono" id="tpl-bundle">—</p>
             <p class="meta-head__file" id="tpl-file"></p>
+            <p class="tpl-tags" id="tpl-tags">
+              <span class="tag" id="tpl-tag" hidden></span>
+              <a class="tpl-link" id="tpl-link" href="#" target="_blank" rel="noopener noreferrer" hidden>View on the App Store ↗</a>
+            </p>
           </div>
         </div>
 
@@ -479,12 +497,61 @@
       </div>
 
       <div class="modal__footer">
+        <button type="button" class="btn btn--ghost btn--sm" id="tpl-back" hidden>
+          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M15 5l-7 7 7 7"/></svg>
+          Results
+        </button>
         <button type="button" class="btn btn--ghost btn--sm" id="tpl-toggle-all">Select all</button>
         <span class="modal__spacer"></span>
         <button type="button" class="btn btn--ghost" id="tpl-cancel">Cancel</button>
         <button type="submit" class="btn btn--primary" id="tpl-apply">Apply selected</button>
       </div>
     </form>
+  </dialog>
+
+  <!-- ============ App Store search dialog ============ -->
+  <dialog class="modal modal--search" id="search-dialog" aria-labelledby="search-title">
+    <div class="modal__inner">
+      <div class="modal__header">
+        <h2 class="card__title" id="search-title">Search the App Store</h2>
+        <button type="button" class="icon-btn" id="search-close" aria-label="Close">
+          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg>
+        </button>
+      </div>
+
+      <form class="search-form" id="search-form" role="search" novalidate autocomplete="off">
+        <label class="visually-hidden" for="search-query">App name</label>
+        <input class="input search-form__query" id="search-query" type="search" placeholder="App name, e.g. Notion" maxlength="100" spellcheck="false" autocapitalize="off" autocorrect="off" enterkeyhint="search">
+        <label class="visually-hidden" for="search-country">Store country</label>
+        <select class="input select search-form__country" id="search-country">
+          <option value="US">🇺🇸 US</option>
+          <option value="DE">🇩🇪 DE</option>
+          <option value="GB">🇬🇧 GB</option>
+          <option value="FR">🇫🇷 FR</option>
+          <option value="JP">🇯🇵 JP</option>
+          <option value="CA">🇨🇦 CA</option>
+          <option value="AU">🇦🇺 AU</option>
+        </select>
+        <button type="submit" class="btn btn--primary search-form__submit" id="search-submit">
+          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5"/><path d="M15.5 15.5L20 20"/></svg>
+          <span class="spinner" hidden></span>
+          <span>Search</span>
+        </button>
+      </form>
+
+      <div class="modal__body search-body">
+        <div class="search-status" id="search-status" role="status" aria-live="polite">
+          <span class="spinner" id="search-spinner" hidden></span>
+          <span id="search-status-text">Search by app name, then pick a result to choose what to copy.</span>
+        </div>
+        <ul class="search-results" id="search-results" aria-label="Search results"></ul>
+      </div>
+
+      <p class="search-privacy">
+        <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3l7.5 3v5.5c0 4.6-3.2 8.4-7.5 9.5-4.3-1.1-7.5-4.9-7.5-9.5V6L12 3z"/></svg>
+        Only your search text goes to Apple’s public iTunes Search API. Your .ipa never leaves this device.
+      </p>
+    </div>
   </dialog>
 
   <footer class="site-footer">
@@ -508,7 +575,7 @@
         var text = document.getElementById('error-text');
         if (!banner) return;
         title.textContent = 'The IPA engine failed to load';
-        text.textContent = 'Your browser could not load the app scripts (js/app.js, js/ipa-patcher.js, js/icon-editor.js or the fflate library from cdn.jsdelivr.net). Check your connection, disable content blockers for this page, use an up-to-date browser, then reload.';
+        text.textContent = 'Your browser could not load the app scripts (js/app.js, js/ipa-patcher.js, js/icon-editor.js, js/appstore.js or the fflate library from cdn.jsdelivr.net). Check your connection, disable content blockers for this page, use an up-to-date browser, then reload.';
         banner.hidden = false;
         var dz = document.getElementById('dropzone');
         if (dz) dz.classList.add('is-disabled');

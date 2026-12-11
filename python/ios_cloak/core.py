@@ -37,6 +37,7 @@ __all__ = [
     "PatchOptions",
     "PatchResult",
     "inspect_ipa",
+    "macho_is_encrypted",
     "patch_ipa",
     "parse_strings",
     "update_strings_file",
@@ -67,6 +68,7 @@ class IpaMetadata:
     file_sharing_enabled: bool
     has_supported_devices: bool
     icon_bytes: bytes | None = None
+    is_encrypted: bool = False
 
 
 @dataclass
@@ -514,14 +516,136 @@ def _find_icon_bytes(zf: zipfile.ZipFile, names: list[str], app_dir: str, info: 
             data = zf.read(item)
         except Exception:
             continue
-        if not data.startswith(b"\x89PNG\r\n\x1a\n"):
+        if not data.startswith(_PNG_SIGNATURE):
             continue
-        if data[12:16] == b"CgBI":
-            data = _normalize_cgbi_png(data)
-            if data is None:
-                continue
-        return data
+        png = _to_standard_png(data)
+        if png is not None:
+            return png
+
+    # App Store IPAs carry the marketing artwork at the ZIP root (often a
+    # JPEG or PNG without an extension).
+    root_files = {n.lower(): n for n in names if "/" not in n}
+    for artwork in _ITUNES_ARTWORK_NAMES:
+        name = root_files.get(artwork.lower())
+        if name is None:
+            continue
+        try:
+            png = _to_standard_png(zf.read(name))
+        except Exception:
+            continue
+        if png is not None:
+            return png
     return None
+
+
+_PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
+_ITUNES_ARTWORK_NAMES = ("iTunesArtwork@2x", "iTunesArtwork", "iTunesArtwork.png")
+
+
+def _to_standard_png(data: bytes) -> bytes | None:
+    """Return ``data`` as a standard PNG (CgBI fixed, other formats re-encoded)."""
+    if data.startswith(_PNG_SIGNATURE):
+        if data[12:16] == b"CgBI":
+            return _normalize_cgbi_png(data)
+        return data
+    try:
+        from PIL import Image
+    except ImportError:  # pragma: no cover - dependency missing
+        return None
+    try:
+        with Image.open(io.BytesIO(data)) as src:
+            src.load()
+            has_alpha = "A" in src.getbands() or "transparency" in src.info
+            img = src if src.mode in ("RGB", "RGBA") else src.convert("RGBA" if has_alpha else "RGB")
+            buf = io.BytesIO()
+            img.save(buf, format="PNG")
+            return buf.getvalue()
+    except Exception:
+        return None
+
+
+# --------------------------------------------------------------------------- #
+# FairPlay encryption detection
+# --------------------------------------------------------------------------- #
+
+_LC_ENCRYPTION_INFO = 0x21
+_LC_ENCRYPTION_INFO_64 = 0x2C
+_FAT_MAGIC = 0xCAFEBABE
+_FAT_MAGIC_64 = 0xCAFEBABF
+_MACHO_MAGICS = {  # little-endian read of the first 4 bytes -> (endianness, is_64)
+    0xFEEDFACE: ("<", False),
+    0xFEEDFACF: ("<", True),
+    0xCEFAEDFE: (">", False),
+    0xCFFAEDFE: (">", True),
+}
+_MAX_LOAD_COMMANDS = 16 * 1024 * 1024
+_MAX_FAT_ARCHS = 32
+
+
+def _thin_macho_encrypted(f: Any, base: int) -> bool:
+    f.seek(base)
+    header = f.read(28)
+    if len(header) < 28:
+        return False
+    magic = struct.unpack("<I", header[:4])[0]
+    if magic not in _MACHO_MAGICS:
+        return False
+    endian, is64 = _MACHO_MAGICS[magic]
+    ncmds, sizeofcmds = struct.unpack(endian + "II", header[16:24])
+    f.seek(base + (32 if is64 else 28))
+    cmds = f.read(min(sizeofcmds, _MAX_LOAD_COMMANDS))
+    offset = 0
+    for _ in range(ncmds):
+        if offset + 8 > len(cmds):
+            break
+        cmd, cmdsize = struct.unpack(endian + "II", cmds[offset:offset + 8])
+        if cmd in (_LC_ENCRYPTION_INFO, _LC_ENCRYPTION_INFO_64) and offset + 20 <= len(cmds):
+            # struct encryption_info_command { cmd, cmdsize, cryptoff, cryptsize, cryptid }
+            cryptid = struct.unpack(endian + "I", cmds[offset + 16:offset + 20])[0]
+            if cryptid != 0:
+                return True
+        if cmdsize < 8:
+            break
+        offset += cmdsize
+    return False
+
+
+def macho_is_encrypted(f: Any) -> bool:
+    """True if a (thin or fat/universal) Mach-O has an encryption command with ``cryptid != 0``.
+
+    ``f`` must be a readable, seekable binary file object.
+    """
+    f.seek(0)
+    head = f.read(8)
+    if len(head) < 8:
+        return False
+    magic, nfat = struct.unpack(">II", head)
+    if magic in (_FAT_MAGIC, _FAT_MAGIC_64):
+        if not 0 < nfat <= _MAX_FAT_ARCHS:
+            return False
+        arch_fmt, arch_size = (">iiQQII", 32) if magic == _FAT_MAGIC_64 else (">iiIII", 20)
+        table = f.read(nfat * arch_size)
+        offsets = [
+            struct.unpack(arch_fmt, table[i * arch_size:(i + 1) * arch_size])[2]
+            for i in range(len(table) // arch_size)
+        ]
+        return any(_thin_macho_encrypted(f, off) for off in sorted(offsets))
+    return _thin_macho_encrypted(f, 0)
+
+
+def _detect_encryption(zf: zipfile.ZipFile, names: list[str], app_dir: str, info: dict) -> bool:
+    """FairPlay check: ``SC_Info/*.sinf`` present, or the main binary has ``cryptid != 0``."""
+    sinf_re = re.compile(re.escape(app_dir) + r"SC_Info/[^/]+\.sinf$", re.IGNORECASE)
+    if any(sinf_re.match(n) for n in names):
+        return True
+    executable = _as_str(info.get("CFBundleExecutable"))
+    if not executable or (app_dir + executable) not in names:
+        return False
+    try:
+        with zf.open(app_dir + executable) as f:
+            return macho_is_encrypted(f)
+    except (OSError, struct.error, zipfile.BadZipFile, zlib.error, EOFError):
+        return False
 
 
 # --------------------------------------------------------------------------- #
@@ -580,6 +704,7 @@ def inspect_ipa(ipa_path: str | Path) -> IpaMetadata:
         app_dir = _find_app_dir(names)
         info = _load_plist(zf.read(app_dir + "Info.plist"), app_dir + "Info.plist")
         icon = _find_icon_bytes(zf, names, app_dir, info)
+        encrypted = _detect_encryption(zf, names, app_dir, info)
 
     return IpaMetadata(
         app_dir=app_dir,
@@ -595,6 +720,7 @@ def inspect_ipa(ipa_path: str | Path) -> IpaMetadata:
         file_sharing_enabled=bool(info.get("UIFileSharingEnabled", False)),
         has_supported_devices="UISupportedDevices" in info,
         icon_bytes=icon,
+        is_encrypted=encrypted,
     )
 
 
@@ -640,6 +766,11 @@ def patch_ipa(
         old_bundle_id = _as_str(info.get("CFBundleIdentifier"))
         executable = _as_str(info.get("CFBundleExecutable"))
         _report(on_progress, 8, f"Found {app_dir}")
+        if _detect_encryption(zin, names, app_dir, info):
+            summary.append(
+                "Warning: the app binary is FairPlay-encrypted; the patched .ipa will not "
+                "launch until it is replaced with a decrypted build"
+            )
 
         replacements: dict[str, bytes] = {}
         removed: set[str] = set()

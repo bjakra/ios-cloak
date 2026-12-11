@@ -1,14 +1,17 @@
 # iOS Cloak
 
-Edit iOS `.ipa` files on the fly — change app name, bundle identifier (for side-by-side duplicate installs), custom app icon, and common iOS tweaks — either **100% client-side in your browser (GitHub Pages)** or via a **Python CLI & CustomTkinter desktop GUI**.
+Edit iOS `.ipa` files on the fly — change app name, bundle identifier (for side-by-side duplicate installs), custom app icon, and common iOS tweaks — either **100% client-side in your browser** at **[bjakra.github.io/ios-cloak](https://bjakra.github.io/ios-cloak/)** or via the **Python CLI & PySide6 (Qt6) desktop GUI** (also packaged as portable Linux `.AppImage` and Windows `.exe` builds).
 
-> **Note on Code Signing:** Modifying an `.ipa` invalidates its existing `_CodeSignature`. iOS Cloak outputs a clean, ready-to-sign `.ipa` that you can install with **AltStore, SideStore, Sideloadly, LiveContainer, TrollStore, Feather, or ESign**. Input `.ipa` files must already be decrypted.
+> **Note on Code Signing:** Modifying an `.ipa` invalidates its existing `_CodeSignature`. iOS Cloak outputs a clean, ready-to-sign `.ipa` that you can install with **AltStore, SideStore, Sideloadly, LiveContainer, TrollStore, Feather, or ESign**. Target `.ipa` files must already be decrypted to be sideloaded (encrypted App Store `.ipa` files can still be used as templates).
 
 ## Features
 
 - **Rename App**: Updates `CFBundleDisplayName` and `CFBundleName` in `Info.plist` and localized `*.lproj/InfoPlist.strings`.
 - **Change Bundle Identifier**: Updates `CFBundleIdentifier` in the main app and automatically re-prefixes `PlugIns/*.appex` and `Watch/*.app` (or strips them).
 - **Replace App Icon**: Generates standard iOS icon sizes (`120×120`, `180×180`, `152×152`, `167×167`, `1024×1024`), writes `CFBundleIcons` / `CFBundleIcons~ipad`, and removes `CFBundleIconName` so iOS uses your custom icon instead of `Assets.car` without breaking in-app graphics.
+- **Built-in Icon Photo Editor**: Auto-trim uniform/transparent margins, manual drag-to-crop/snip, rotate & flip, brush/eraser/shape/background fill drawing, iOS squircle mask preview, and undo/redo.
+- **Copy from Template `.ipa`**: Inspect a second `.ipa` (including FairPlay-encrypted App Store `.ipa` files with `iTunesArtwork` fallback) and selectively copy its name, bundle ID, icon, version, build, min iOS, or Files sharing.
+- **App Store Template Search**: Search Apple's public App Store catalog (zero Apple login required) and selectively copy any app's name, bundle ID, 1024×1024 icon, version, or minimum iOS version.
 - **Custom iOS Options**:
   - Strip `PlugIns/` and `Watch/` extensions (saves App ID slots for free Apple IDs)
   - Enable Files app sharing (`UIFileSharingEnabled` + `LSSupportsOpeningDocumentsInPlace`)
@@ -20,46 +23,57 @@ Edit iOS `.ipa` files on the fly — change app name, bundle identifier (for sid
 
 ```text
 ios-cloak/
-├── SPEC.md                       # Shared technical specification & module contracts
-├── .github/workflows/pages.yml   # Auto-deploy web/ to GitHub Pages
-├── web/                          # Client-side Vanilla JS web app (GitHub Pages)
+├── SPEC.md                          # Shared technical specification & module contracts
+├── .github/workflows/
+│   ├── pages.yml                    # Auto-deploy web/ to GitHub Pages
+│   └── release.yml                  # Build portable Linux AppImage & Windows .exe
+├── packaging/                       # PyInstaller spec & Linux/Windows build scripts
+├── web/                             # Client-side Vanilla JS web app (GitHub Pages)
 │   ├── index.html
-│   ├── css/styles.css
+│   ├── css/
+│   │   ├── styles.css
+│   │   └── icon-editor.css
 │   └── js/
-│       ├── bplist.js             # Binary/XML plist & .strings parser/serializer
-│       ├── icon.js               # Canvas iOS icon generator
-│       ├── ipa-patcher.js        # Core browser IPA patcher
-│       └── app.js                # UI controller
-├── python/                       # Python core patcher, CLI, and CustomTkinter GUI
+│       ├── bplist.js                # Binary/XML plist & .strings parser/serializer
+│       ├── icon.js                  # Canvas iOS icon generator
+│       ├── icon-editor.js           # Icon photo editor modal
+│       ├── appstore.js              # Public iTunes Search API client
+│       ├── ipa-patcher.js           # Core browser IPA patcher
+│       └── app.js                   # UI controller
+├── python/                          # Python core patcher, CLI, and PySide6 GUI
 │   ├── pyproject.toml
 │   ├── requirements.txt
 │   ├── run_gui.py
 │   └── ios_cloak/
 │       ├── __init__.py
 │       ├── core.py
+│       ├── appstore.py
 │       ├── cli.py
 │       └── gui.py
 └── tests/
-    ├── web/
-    └── python/
+    ├── web/                         # 99 Node.js tests
+    └── python/                      # 101 Python tests
 ```
 
 ## Quick Start
 
 ### Web App (GitHub Pages)
-1. Push this repo to GitHub and enable **Settings → Pages → Source: GitHub Actions**.
+1. Open **[https://bjakra.github.io/ios-cloak/](https://bjakra.github.io/ios-cloak/)**.
 2. Or test locally:
    ```bash
    python3 -m http.server 8000 --directory web
    ```
    Open `http://localhost:8000`.
 
-### Python CLI & GUI
+### Portable Desktop App (Linux AppImage / Windows `.exe`)
+Download `iOS-Cloak-linux-x86_64.AppImage` or `iOS-Cloak-windows-x64.exe` from **GitHub Releases** (or trigger the **Release Desktop Builds** workflow in GitHub Actions).
+
+### Python CLI & PySide6 GUI (From Source)
 ```bash
 cd python
 pip install -r requirements.txt
 
-# Launch desktop GUI
+# Launch PySide6 desktop GUI
 python run_gui.py
 
 # Or use the CLI

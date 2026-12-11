@@ -7,11 +7,12 @@
     Creates an isolated virtual environment, installs the app's requirements
     plus PyInstaller, and runs packaging\ios-cloak.spec in "onefile" mode.
     The result is equivalent to `pyinstaller --onefile --windowed`. Python,
-    tkinter/Tcl/Tk, Pillow and CustomTkinter are all bundled inside the .exe.
+    PySide6 (Qt) and Pillow are all bundled inside the .exe; unused heavy Qt
+    modules are excluded by the spec.
 
 .PARAMETER Python
-    64-bit Python 3.10+ interpreter (with tkinter) used to create the build
-    venv. Default: "python".
+    64-bit Python 3.10+ interpreter used to create the build venv.
+    Default: "python".
 
 .PARAMETER NoVenv
     Install the build dependencies into -Python directly instead of a venv.
@@ -61,7 +62,7 @@ foreach ($required in @($SpecFile, $Requirements, (Join-Path $RepoRoot "python\r
     }
 }
 if (-not (Get-Command $Python -ErrorAction SilentlyContinue)) {
-    throw "Python interpreter '$Python' not found. Install 64-bit Python 3.10+ from python.org (with Tcl/Tk)."
+    throw "Python interpreter '$Python' not found. Install 64-bit Python 3.10+ from python.org."
 }
 
 # No double quotes inside: Windows PowerShell 5.1 mangles them in native args.
@@ -71,8 +72,6 @@ if sys.version_info < (3, 10):
     sys.exit('Python 3.10+ is required, found ' + sys.version.split()[0])
 if struct.calcsize('P') != 8:
     sys.exit('A 64-bit Python is required to build the x64 executable')
-import tkinter
-tkinter.Tcl()
 '@
 Invoke-Native $Python -c $check
 
@@ -98,10 +97,11 @@ Invoke-Native $Py -m pip install --disable-pip-version-check --quiet -r $Require
 
 Write-Step "Checking that the GUI imports cleanly"
 $env:PYTHONPATH = Join-Path $RepoRoot "python"
+$env:QT_QPA_PLATFORM = "offscreen"
 try {
-    Invoke-Native $Py -c "import tkinter, customtkinter, PIL.ImageTk, ios_cloak.gui, ios_cloak.core"
+    Invoke-Native $Py -c "import PySide6.QtWidgets, PIL.Image, ios_cloak.core, ios_cloak.appstore, ios_cloak.gui"
 } finally {
-    Remove-Item Env:PYTHONPATH -ErrorAction SilentlyContinue
+    Remove-Item Env:PYTHONPATH, Env:QT_QPA_PLATFORM -ErrorAction SilentlyContinue
 }
 
 # --------------------------------------------------------------------------- #
