@@ -30,9 +30,10 @@ from PySide6.QtWidgets import (
 )
 
 from ios_cloak.appstore import AppStoreApp, search_app_store, download_artwork
-from ios_cloak.asset_catalog import NativeIcon
+from ios_cloak.asset_catalog import IconCatalog, NativeIcon
 from ios_cloak.core import (
-    IpaError, IpaMetadata, PatchOptions, PatchResult, inspect_ipa, patch_ipa, prepare_template_icon,
+    IpaError, IpaMetadata, PatchOptions, PatchResult, inspect_ipa, patch_ipa, prepare_preset_icon,
+    prepare_template_icon,
     register_optional_image_plugins,
 )
 from ios_cloak.preset import (
@@ -338,6 +339,7 @@ class CopySettingsDialog(QDialog):
 class SavePresetDialog(QDialog):
     def __init__(
         self, parent: QWidget, bundle_id: str | None, source_id: str, replacement_icon: Path | None,
+        *, icon_catalog: IconCatalog | None = None,
     ) -> None:
         super().__init__(parent)
         self.setWindowTitle("Save Preset")
@@ -361,9 +363,12 @@ class SavePresetDialog(QDialog):
         layout.addRow("", self.suffix)
         self.suffix_hint = _text("Use dot-separated letters, digits, or hyphens.", wrap=True)
         layout.addRow("", self.suffix_hint)
-        self.include_icon = QCheckBox("Include current replacement icon")
-        self.include_icon.setEnabled(replacement_icon is not None)
-        self.include_icon.setChecked(replacement_icon is not None)
+        self.include_icon = QCheckBox(
+            "Include icon and its iOS appearances" if icon_catalog else "Include current replacement icon"
+        )
+        has_icon = replacement_icon is not None or icon_catalog is not None
+        self.include_icon.setEnabled(has_icon)
+        self.include_icon.setChecked(has_icon)
         layout.addRow(self.include_icon)
 
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel)
@@ -883,6 +888,7 @@ class IpaEditor(QMainWindow):
         self._metadata: IpaMetadata | None = None
         self._icon_path: Path | None = None
         self._native_icon: NativeIcon | None = None
+        self._portable_icon: IconCatalog | None = None
         self._icon_temp: TemporaryDirectory | None = None
         self._native_style = QApplication.style().name()
         self._theme = "System"
@@ -1159,7 +1165,9 @@ class IpaEditor(QMainWindow):
             self._native_icon is None and self._metadata is not None and self._metadata.icon_bytes is not None
         )
         self.edit_icon.setEnabled(ready and has_icon)
-        self.edit_icon.setToolTip("Editing this preview creates a flat icon." if self._native_icon else "")
+        self.edit_icon.setToolTip(
+            "Editing this preview creates a flat icon." if self._native_icon or self._portable_icon else ""
+        )
         self.clear_icon.setEnabled(ready and (self._icon_path is not None or self._native_icon is not None))
 
     def _select_preset(self) -> None:
@@ -1199,28 +1207,65 @@ class IpaEditor(QMainWindow):
             value = getattr(preset, key)
             if value is not None:
                 checkbox.setChecked(value)
-        if preset.icon_bytes is not None:
-            try:
-                preview = _preview(_read_icon(BytesIO(preset.icon_bytes), 512))
-                self._use_generated_icon(preset.icon_bytes, preview, f"Icon from {preset.preset_name}")
-            except (OSError, ValueError, Image.DecompressionBombError) as exc:
-                self._error("Could not apply the preset icon", str(exc))
-                return
-
         message = f"Applied preset “{preset.preset_name}”."
         if needs_source_id:
             message += " A source Bundle ID is needed to apply its suffix."
-        self.status.setText(message)
-        self.log.appendPlainText(message)
+        catalog = preset.icon_catalog
+        target = self._ipa_path
+
+        def finish(native: NativeIcon | None, available: bool) -> None:
+            status = message
+            if preset.icon_bytes is not None:
+                try:
+                    preview = _preview(_read_icon(BytesIO(preset.icon_bytes), 512))
+                    self._use_generated_icon(preset.icon_bytes, preview, f"Icon from {preset.preset_name}")
+                except (OSError, ValueError, Image.DecompressionBombError) as exc:
+                    if native is None:
+                        self._error("Could not apply the preset icon", str(exc))
+                        return
+                    self._clear_icon()
+                    self.log.appendPlainText(f"Could not show the preset icon preview — {exc}")
+            elif native is not None:
+                self._clear_icon()
+            if native is not None:
+                self._show_native_icon(native, catalog)
+            elif catalog is not None and preset.icon_bytes is not None:
+                self._portable_icon = catalog
+                self._refresh_controls()
+            if not available:
+                if target is None:
+                    status += " Load an IPA to use its saved icon appearances."
+                elif preset.icon_bytes is not None:
+                    status += " Using its PNG because the icon appearances could not be merged."
+                else:
+                    status += " The saved icon could not be applied."
+            self.status.setText(status)
+            self.log.appendPlainText(status)
+
+        if catalog is None or target is None:
+            finish(None, catalog is None)
+            return
+
+        def prepare(_report: Progress) -> NativeIcon | None:
+            try:
+                return prepare_preset_icon(catalog, target)
+            except IpaError:
+                return None
+
+        self.status.setText("Preparing preset icon…")
+        self._run_job(prepare, lambda native: finish(native, native is not None), "Could not apply preset")
 
     def _save_preset(self) -> None:
         fields = {key: entry.text().strip() or None for key, entry in self.fields.items()}
         source_id = self._metadata.bundle_id if self._metadata is not None else ""
-        dialog = SavePresetDialog(self, fields["bundle_id"], source_id, self._icon_path)
+        dialog = SavePresetDialog(
+            self, fields["bundle_id"], source_id, self._icon_path, icon_catalog=self._portable_icon,
+        )
         accepted = dialog.exec() == QDialog.DialogCode.Accepted
         name = dialog.name.text().strip()
         suffix = dialog.bundle_suffix()
         icon_path = self._icon_path if dialog.include_icon.isChecked() else None
+        catalog = self._portable_icon if dialog.include_icon.isChecked() else None
         dialog.deleteLater()
         if not accepted:
             return
@@ -1238,7 +1283,9 @@ class IpaEditor(QMainWindow):
 
         def persist(_report: Progress) -> Preset:
             icon_bytes = icon_file_to_png(icon_path) if icon_path is not None else None
-            settings = dict(**fields, **options, bundle_id_suffix=suffix, icon_bytes=icon_bytes)
+            settings = dict(
+                **fields, **options, bundle_id_suffix=suffix, icon_bytes=icon_bytes, icon_catalog=catalog,
+            )
             if existing is None:
                 preset = new_preset(name, **settings)
             else:
@@ -1491,9 +1538,7 @@ class IpaEditor(QMainWindow):
         if "icon" in selection and native_icon is not None:
             if artwork is None:
                 self._clear_icon()
-            self._native_icon = native_icon
-            self.icon_name.setText("Layered template icon" if native_icon.layered else "Template icon appearances")
-            self._refresh_controls()
+            self._show_native_icon(native_icon, native_icon.portable)
         for key in selection:
             if key in self.fields:
                 value = str(source.values[key])
@@ -1553,14 +1598,22 @@ class IpaEditor(QMainWindow):
     def _show_replacement_icon(self, path: Path, preview: Image.Image, name: str | None = None) -> None:
         self._icon_path = path
         self._native_icon = None
+        self._portable_icon = None
         self.icon_name.setText(name or path.name)
         self.replacement_preview.set_image(preview)
         self.status.setText("Ready to patch.")
         self._refresh_controls()
 
+    def _show_native_icon(self, native: NativeIcon, catalog: IconCatalog | None) -> None:
+        self._native_icon = native
+        self._portable_icon = catalog
+        self.icon_name.setText("Layered icon" if native.layered else "Icon with appearances")
+        self._refresh_controls()
+
     def _clear_icon(self) -> None:
         self._icon_path = None
         self._native_icon = None
+        self._portable_icon = None
         self.icon_name.setText("No replacement icon")
         self.replacement_preview.set_image(None)
         self._refresh_controls()

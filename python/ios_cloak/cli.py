@@ -198,6 +198,7 @@ def _save_cli_preset(merged: Preset, base: Preset | None, args: argparse.Namespa
     settings = {k: v for k, v in vars(merged).items() if k not in ("preset_name", "id", "created_at")}
     if args.icon is not None:
         settings["icon_bytes"] = icon_file_to_png(args.icon)
+        settings["icon_catalog"] = None
     return save_preset(new_preset(name, **settings), args.save_preset)
 
 
@@ -267,9 +268,12 @@ def main(argv: Sequence[str] | None = None) -> int:
             options = preset_to_patch_options(
                 merged, metadata,
                 icon_out_path=None if args.icon is not None else Path(tmp) / "preset-icon.png",
+                target_ipa=args.input if args.icon is None else None,
             )
             if args.icon is not None:
                 options.icon_path = args.icon
+            elif merged.icon_catalog is not None and options.native_icon is None:
+                print("Warning: the saved icon catalog could not be merged. Using the preset PNG.", file=sys.stderr)
             if needs_template_id and options.bundle_id is None:
                 raise PresetError(
                     "Cannot apply the bundle ID suffix: the input app has no CFBundleIdentifier"

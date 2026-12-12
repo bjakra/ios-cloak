@@ -506,6 +506,40 @@ function iconAssetName(info) {
     info['CFBundleIcons~ipad']?.CFBundlePrimaryIcon?.CFBundleIconName || info.CFBundleIconName);
 }
 
+// Info.plist hints that describe the target's own flat icon. Known-good Icon Composer
+// builds never carry them, and leaving them beside a copied layered catalog icon can
+// make iOS render a flat image instead of the icon stack.
+const FLAT_ICON_HINTS = ['CFBundleIconUsesAutomaticDarkModeVariant', 'UIPrerenderedIcon'];
+
+/**
+ * Make every primary-icon reference resolve to the copied catalog icon `name`.
+ * Alternate icons and unrelated primary-icon keys are kept. Loose PNG fallbacks point at
+ * the generated Cloak* files when there are any; otherwise the target's stale loose
+ * references are removed so iOS falls back to the catalog's own flat rendition.
+ */
+function pointPrimaryIconAtCatalog(info, name, hasLooseIcons) {
+  for (const [key, files] of [
+    ['CFBundleIcons', ['CloakAppIcon60x60']],
+    ['CFBundleIcons~ipad', ['CloakAppIcon60x60', 'CloakAppIcon76x76', 'CloakAppIcon83.5x83.5']],
+  ]) {
+    const icons = isPlistDict(info[key]) ? { ...info[key] } : {};
+    const primary = isPlistDict(icons.CFBundlePrimaryIcon) ? { ...icons.CFBundlePrimaryIcon } : {};
+    for (const hint of FLAT_ICON_HINTS) delete primary[hint];
+    primary.CFBundleIconName = name;
+    if (hasLooseIcons) primary.CFBundleIconFiles = files;
+    else delete primary.CFBundleIconFiles;
+    icons.CFBundlePrimaryIcon = primary;
+    info[key] = icons;
+  }
+  for (const hint of FLAT_ICON_HINTS) delete info[hint];
+  if (Object.hasOwn(info, 'CFBundleIconName')) info.CFBundleIconName = name;
+  for (const [key, value] of [['CFBundleIconFile', 'CloakAppIcon60x60'], ['CFBundleIconFiles', ['CloakAppIcon60x60']]]) {
+    if (!Object.hasOwn(info, key)) continue;
+    if (hasLooseIcons) info[key] = value;
+    else delete info[key];
+  }
+}
+
 function findIconCandidates(entries, appDir, info) {
   const rootFiles = new Map();
   for (const e of entries) {
@@ -797,18 +831,31 @@ export async function inspectIpa(ipaData, deps = {}) {
 /** Prepare a native icon for a specific target IPA, including encrypted templates. */
 export async function prepareTemplateIcon(template, target, deps = {}) {
   const zipLib = await getZipLib(deps.zipLib);
-  const read = async (archive) => {
-    const bytes = await toBytes(archive);
-    const { entries } = readZip(bytes);
-    const { appDir, infoEntry } = locateApp(entries);
-    const { value: info } = readPlist(readEntry(bytes, infoEntry, zipLib));
-    const car = entries.find((entry) => entry.name === appDir + 'Assets.car');
-    return { name: iconAssetName(info), car: car && readEntry(bytes, car, zipLib) };
-  };
-  const source = await read(template);
+  const source = await readIconCatalog(template, zipLib);
   if (!source.name || !source.car) return null;
-  const dest = await read(target);
-  return copyCatalogIcon(source.car, dest.car, source.name, dest.name);
+  const native = await preparePresetIcon({ data: source.car, name: source.name }, target, { zipLib });
+  if (!native) return null;
+  // Keep the existing template merge usable if the source cannot be isolated.
+  try {
+    const isolated = copyCatalogIcon(source.car, null, source.name, '');
+    native.portable = { data: isolated.data, name: isolated.name };
+  } catch { /* the merged icon can still be used for this IPA */ }
+  return native;
+}
+
+async function readIconCatalog(archive, zipLib) {
+  const bytes = await toBytes(archive);
+  const { entries } = readZip(bytes);
+  const { appDir, infoEntry } = locateApp(entries);
+  const { value: info } = readPlist(readEntry(bytes, infoEntry, zipLib));
+  const car = entries.find((entry) => entry.name === appDir + 'Assets.car');
+  return { name: iconAssetName(info), car: car && readEntry(bytes, car, zipLib) };
+}
+
+/** Merge a stored icon catalog into the current IPA. */
+export async function preparePresetIcon(portable, target, deps = {}) {
+  const dest = await readIconCatalog(target, await getZipLib(deps.zipLib));
+  return copyCatalogIcon(portable.data, dest.car, portable.name, dest.name);
 }
 
 /* ------------------------------------------------------------------ */
@@ -1023,12 +1070,7 @@ export async function patchIpa(ipaData, options = {}, onProgress) {
     const name = appDir + 'Assets.car';
     if (entries.some((entry) => entry.name === name)) replaced.set(name, nativeIcon.data);
     else added.push({ name, data: nativeIcon.data });
-    for (const key of ['CFBundleIcons', 'CFBundleIcons~ipad']) {
-      const current = isPlistDict(info[key]) ? info[key] : {};
-      const primary = isPlistDict(current.CFBundlePrimaryIcon) ? current.CFBundlePrimaryIcon : {};
-      info[key] = { ...current, CFBundlePrimaryIcon: { ...primary, CFBundleIconName: nativeIcon.name } };
-    }
-    if (Object.hasOwn(info, 'CFBundleIconName')) info.CFBundleIconName = nativeIcon.name;
+    pointPrimaryIconAtCatalog(info, nativeIcon.name, Boolean(iconFile));
     summary.push(nativeIcon.layered ? 'Copied layered template icon' : 'Copied template icon appearances');
   }
   if (iconFile) {
@@ -1040,16 +1082,7 @@ export async function patchIpa(ipaData, options = {}, onProgress) {
       for (const e of entries) if (e.name === name) removed.add(name);
       added.push({ name, data: icon.bytes });
     }
-    if (nativeIcon) {
-      for (const [key, files] of [
-        ['CFBundleIcons', ['CloakAppIcon60x60']],
-        ['CFBundleIcons~ipad', ['CloakAppIcon60x60', 'CloakAppIcon76x76', 'CloakAppIcon83.5x83.5']],
-      ]) {
-        info[key].CFBundlePrimaryIcon = { CFBundleIconName: nativeIcon.name, CFBundleIconFiles: files };
-      }
-      if (Object.hasOwn(info, 'CFBundleIconFile')) info.CFBundleIconFile = 'CloakAppIcon60x60';
-      if (Object.hasOwn(info, 'CFBundleIconFiles')) info.CFBundleIconFiles = ['CloakAppIcon60x60'];
-    } else {
+    if (!nativeIcon) {
       for (const k of ['CFBundleIconName', 'CFBundleIconFile', 'CFBundleIconFiles']) delete info[k];
       info.CFBundleIcons = {
         CFBundlePrimaryIcon: {

@@ -5,10 +5,17 @@ from struct import iter_unpack, pack, pack_into, unpack_from
 
 
 @dataclass(frozen=True)
+class IconCatalog:
+    data: bytes
+    name: str
+
+
+@dataclass(frozen=True)
 class NativeIcon:
     data: bytes
     name: str
     layered: bool
+    portable: IconCatalog | None = None
 
 
 _ICON_LAYOUTS = {12, 1010, 1019}

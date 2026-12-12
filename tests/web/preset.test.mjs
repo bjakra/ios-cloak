@@ -8,6 +8,7 @@ import {
   createPreset,
   serializePreset,
   parsePreset,
+  presetIconCatalog,
   presetIconToFile,
   presetFilename,
   readPresetFile,
@@ -91,6 +92,19 @@ test('createPreset stores the icon as base64 PNG and presetIconToFile restores i
   assert.equal(presetIconToFile(await createPreset()), null);
   // Blob and raw bytes are accepted too
   assert.equal((await createPreset({ iconFile: new Blob([PNG]) })).iconPngBase64, b64(PNG));
+});
+
+test('portable catalog and PNG survive preset export and import together', async () => {
+  // Only the format header is needed to exercise preset serialization.
+  const data = new Uint8Array(32);
+  data.set(new TextEncoder().encode('BOMStore'));
+  const iconCatalog = { name: 'AppIcon', data };
+  const preset = await createPreset({ iconCatalog, iconFile: new File([PNG], 'icon.png', { type: 'image/png' }) });
+  const restored = await readPresetFile(new Blob([serializePreset(preset)]));
+  assert.deepEqual(restored.iconCatalog, { name: 'AppIcon', carBase64: b64(data) });
+  assert.deepEqual(presetIconCatalog(restored), iconCatalog);
+  assert.equal(restored.iconPngBase64, b64(PNG));
+  assert.throws(() => parsePreset({ ...preset, iconCatalog: { name: 'AppIcon', carBase64: b64(PNG) } }), /unreadable/);
 });
 
 test('createPreset enforces the 8 MB icon cap and PNG format', async () => {

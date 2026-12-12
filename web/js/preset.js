@@ -17,7 +17,8 @@
  *       "stripExtensions": true, "enableFileSharing": null,
  *       "removeSupportedDevices": null, "stripCodeSignature": null
  *     },
- *     "iconPngBase64": "iVBORw0KGgo…" | null
+ *     "iconPngBase64": "iVBORw0KGgo…" | null,
+ *     "iconCatalog": { "name": "AppIcon", "carBase64": "Qk9NU3RvcmU…" } (optional)
  *   }
  *
  * Every optional value defaults to `null`, meaning "do not change".
@@ -32,14 +33,15 @@ export const PRESET_MIME_TYPE = 'application/json';
 export const PRESET_STORAGE_KEY = 'ios-cloak.presets.v1';
 /** Maximum decoded icon size */
 export const MAX_ICON_BYTES = 8 * 1024 * 1024;
+const MAX_CATALOG_BYTES = 64 * 1024 * 1024;
 
 export const FIELD_KEYS = Object.freeze(['appName', 'bundleId', 'bundleIdSuffix', 'version', 'buildNumber', 'minimumOsVersion']);
 export const OPTION_KEYS = Object.freeze(['stripExtensions', 'enableFileSharing', 'removeSupportedDevices', 'stripCodeSignature']);
 
 const MAX_NAME_LENGTH = 120;
 const MAX_FIELD_LENGTH = 255;
-// base64 of an 8 MB icon is ~11.2 MB; allow some JSON overhead on top
-const MAX_INPUT_CHARS = 12 * 1024 * 1024;
+// Include room for both the icon catalog and its optional PNG preview.
+const MAX_INPUT_CHARS = (MAX_ICON_BYTES + MAX_CATALOG_BYTES) * 4 / 3 + 32 * 1024;
 
 const BUNDLE_ID_RE = /^[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)*$/;
 const BUNDLE_SUFFIX_RE = /^\.?[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)*$/;
@@ -176,6 +178,51 @@ function normalizeIconBase64(value) {
   return bytesToBase64(bytes);
 }
 
+function catalogName(name) {
+  if (typeof name !== 'string' || name.length > MAX_FIELD_LENGTH || !name.trim() || /[\u0000-\u001f]/.test(name)) {
+    throw new PresetError('The preset’s icon catalog needs a valid icon name.');
+  }
+  return name;
+}
+
+function requireCatalogBytes(data) {
+  if (!(data instanceof Uint8Array) || data.length < 32 ||
+      ![66, 79, 77, 83, 116, 111, 114, 101].every((byte, i) => data[i] === byte)) {
+    throw new PresetError('The preset’s icon catalog is unreadable.');
+  }
+  if (data.length > MAX_CATALOG_BYTES) {
+    throw new PresetError(`The preset’s icon catalog is too large (over ${formatMB(MAX_CATALOG_BYTES)}).`);
+  }
+  return data;
+}
+
+function decodeIconCatalog(catalog) {
+  if (catalog === undefined || catalog === null) return null;
+  if (!isPlainObject(catalog) || typeof catalog.carBase64 !== 'string') {
+    throw new PresetError('"iconCatalog" must contain an icon name and base64 catalog data.');
+  }
+  const name = catalogName(catalog.name);
+  const b64 = catalog.carBase64.replace(/\s+/g, '');
+  if (b64.length > Math.ceil(MAX_CATALOG_BYTES / 3) * 4) {
+    throw new PresetError(`The preset’s icon catalog is too large (over ${formatMB(MAX_CATALOG_BYTES)}).`);
+  }
+  if (!/^[A-Za-z0-9+/]+={0,2}$/.test(b64) || b64.length % 4 === 1 ||
+      (b64.endsWith('=') && b64.length % 4 !== 0)) {
+    throw new PresetError('The preset’s icon catalog contains invalid base64 data.');
+  }
+  let data;
+  try {
+    data = base64ToBytes(b64);
+  } catch {
+    throw new PresetError('The preset’s icon catalog contains invalid base64 data.');
+  }
+  return { name, data: requireCatalogBytes(data) };
+}
+
+function encodeIconCatalog(catalog) {
+  return { name: catalogName(catalog.name), carBase64: bytesToBase64(requireCatalogBytes(catalog.data)) };
+}
+
 function normalizeCreatedAt(v) {
   if (v === undefined || v === null || v === '') return new Date().toISOString();
   if (typeof v !== 'string' || Number.isNaN(Date.parse(v))) throw new PresetError('"createdAt" must be an ISO 8601 date string.');
@@ -189,7 +236,7 @@ function normalizeId(v) {
 }
 
 /** Build the canonical object (fixed key order). */
-function buildPreset({ id, presetName, createdAt, fields, options, iconPngBase64 }) {
+function buildPreset({ id, presetName, createdAt, fields, options, iconPngBase64, iconCatalog }) {
   return {
     schemaVersion: PRESET_SCHEMA_VERSION,
     id,
@@ -198,6 +245,7 @@ function buildPreset({ id, presetName, createdAt, fields, options, iconPngBase64
     fields,
     options,
     iconPngBase64,
+    ...(iconCatalog ? { iconCatalog } : {}),
   };
 }
 
@@ -274,16 +322,18 @@ async function iconToPngBytes(iconFile) {
  *             version: string|null, buildNumber: string|null, minimumOsVersion: string|null },
  *   options: { stripExtensions: boolean|null, enableFileSharing: boolean|null,
  *              removeSupportedDevices: boolean|null, stripCodeSignature: boolean|null },
- *   iconPngBase64: string|null
+ *   iconPngBase64: string|null,
+ *   iconCatalog?: { name: string, carBase64: string }
  * }} Preset
  */
 
 /**
  * Create a new preset.
- * @param {{ presetName?: string, fields?: object, options?: object, iconFile?: File | Blob | null }} [input]
+ * @param {{ presetName?: string, fields?: object, options?: object, iconFile?: File | Blob | null,
+ *           iconCatalog?: { name: string, data: Uint8Array } | null }} [input]
  * @returns {Promise<Preset>}
  */
-export async function createPreset({ presetName, fields, options, iconFile } = {}) {
+export async function createPreset({ presetName, fields, options, iconFile, iconCatalog } = {}) {
   const preset = buildPreset({
     id: generatePresetId(),
     presetName: normalizeName(presetName),
@@ -291,6 +341,7 @@ export async function createPreset({ presetName, fields, options, iconFile } = {
     fields: normalizeFields(fields),
     options: normalizeOptions(options),
     iconPngBase64: null,
+    iconCatalog: iconCatalog ? encodeIconCatalog(iconCatalog) : null,
   });
   if (iconFile) preset.iconPngBase64 = bytesToBase64(await iconToPngBytes(iconFile));
   return preset;
@@ -321,6 +372,7 @@ export function parsePreset(input) {
     }
     throw new PresetError(`Unsupported preset format version: ${JSON.stringify(obj.schemaVersion)}.`);
   }
+  const catalog = decodeIconCatalog(obj.iconCatalog);
   return buildPreset({
     id: normalizeId(obj.id),
     presetName: normalizeName(obj.presetName),
@@ -328,6 +380,7 @@ export function parsePreset(input) {
     fields: normalizeFields(obj.fields),
     options: normalizeOptions(obj.options),
     iconPngBase64: normalizeIconBase64(obj.iconPngBase64),
+    iconCatalog: catalog ? encodeIconCatalog(catalog) : null,
   });
 }
 
@@ -370,6 +423,11 @@ export function presetIconToFile(preset) {
   const b64 = normalizeIconBase64(preset && preset.iconPngBase64);
   if (!b64) return null;
   return new File([base64ToBytes(b64)], 'preset-icon.png', { type: 'image/png' });
+}
+
+/** Get the isolated template catalog so it can be merged into the current IPA. */
+export function presetIconCatalog(preset) {
+  return decodeIconCatalog(preset?.iconCatalog);
 }
 
 /**
@@ -504,4 +562,65 @@ export function deleteLocalPreset(id, storage) {
   const list = before.filter((x) => x.id !== id);
   if (list.length !== before.length) writeLibrary(s, list);
   return list;
+}
+
+// Keep large icon catalogs outside localStorage's small synchronous quota.
+function presetTransaction(mode, operation) {
+  return new Promise((resolve, reject) => {
+    const opening = globalThis.indexedDB.open('ios-cloak-presets', 1);
+    opening.onerror = () => reject(opening.error);
+    opening.onupgradeneeded = () => opening.result.createObjectStore('presets', { keyPath: 'preset.id' });
+    opening.onsuccess = () => {
+      const db = opening.result;
+      try {
+        const tx = db.transaction('presets', mode);
+        const request = operation(tx.objectStore('presets'));
+        tx.oncomplete = () => {
+          db.close();
+          resolve(request.result);
+        };
+        tx.onabort = () => {
+          db.close();
+          reject(tx.error);
+        };
+      } catch (error) {
+        db.close();
+        reject(error);
+      }
+    };
+  });
+}
+
+export async function listBrowserPresets() {
+  const legacy = listSavedPresets();
+  try {
+    const rows = await presetTransaction('readonly', (store) => store.getAll());
+    const saved = rows.sort((a, b) => b.savedAt - a.savedAt).map(({ preset }) => preset);
+    const ids = new Set(saved.map((preset) => preset.id));
+    return [...saved, ...legacy.filter((preset) => !ids.has(preset.id))];
+  } catch {
+    return legacy;
+  }
+}
+
+export async function saveBrowserPreset(preset) {
+  const normalized = parsePreset(preset);
+  try {
+    await presetTransaction('readwrite', (store) => store.put({ preset: normalized, savedAt: Date.now() }));
+  } catch {
+    if (normalized.iconCatalog) {
+      throw new PresetError('Could not store the icon catalog in this browser. Download the preset to keep it.');
+    }
+    saveLocalPreset(normalized);
+  }
+}
+
+export async function deleteBrowserPreset(id) {
+  const legacy = listSavedPresets().some((preset) => preset.id === id);
+  deleteLocalPreset(id);
+  try {
+    await presetTransaction('readwrite', (store) => store.delete(id));
+  } catch (error) {
+    if (!legacy) throw error;
+  }
 }

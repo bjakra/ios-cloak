@@ -4,18 +4,19 @@
  * Pure DOM glue around the engine in ./ipa-patcher.js (SPEC.md §3).
  * Everything runs locally in the browser tab; nothing is uploaded.
  */
-import { inspectIpa, patchIpa, prepareTemplateIcon } from './ipa-patcher.js';
+import { inspectIpa, patchIpa, preparePresetIcon, prepareTemplateIcon } from './ipa-patcher.js';
 import { openIconEditor } from './icon-editor.js';
 import { decodeImageToPngFile } from './image-decode.js';
 import { searchAppStore, fetchAppStoreIcon } from './appstore.js';
 import {
   createPreset,
   serializePreset,
-  parsePreset,
+  readPresetFile,
   presetIconToFile,
-  listSavedPresets,
-  saveLocalPreset,
-  deleteLocalPreset,
+  presetIconCatalog,
+  listBrowserPresets,
+  saveBrowserPreset,
+  deleteBrowserPreset,
   resolvePresetForMeta,
   presetFilename,
 } from './preset.js';
@@ -190,6 +191,7 @@ const state = {
   metaIconOk: false,   // whether meta.iconDataUrl actually decoded
   iconFile: null,      // custom icon File
   nativeIcon: null,    // prepared template catalog for the loaded target
+  portableIcon: null,  // isolated template catalog for presets
   iconUrl: null,       // object URL for custom icon preview
   iconDims: null,      // { w, h }
   template: null,      // { meta, fileName, iconOk } for the "Copy from another .ipa" dialog
@@ -199,7 +201,10 @@ const state = {
   iconStatusBackup: null,
   applyingTemplate: false,
   search: { query: '', country: 'US', results: [], reqId: 0, loading: false },
-  presets: { saved: [], unsaved: [], activeId: null, autoApply: false, saving: false, lastSaved: null },
+  presets: {
+    saved: [], unsaved: [], activeId: null, autoApply: false, saving: false, lastSaved: null,
+    listRequest: 0, pendingIcon: null,
+  },
   resultUrl: null,     // object URL of the patched blob
   resultShareFile: null,
   builtSignature: null,
@@ -759,7 +764,7 @@ function onFormChange() {
   renderChanges(options);
   updatePreview();
   updateIconActions();
-  el.patchBtn.disabled = state.busy || state.decodingIcon || Boolean(invalid);
+  el.patchBtn.disabled = state.busy || state.decodingIcon || Boolean(state.presets.pendingIcon || invalid);
 
   if (!el.resultCard.hidden) {
     el.resultStale.hidden = signatureOf(options) === state.builtSignature;
@@ -888,21 +893,23 @@ function restoreIconStatus() {
 
 function showNativeIcon(nativeIcon) {
   state.nativeIcon = { ...nativeIcon, revision: state.iconReqId };
-  el.iconStatus.textContent = nativeIcon.layered ? 'Layered template icon' : 'Template icon appearances';
+  el.iconStatus.textContent = nativeIcon.layered ? 'Layered icon' : 'Icon with appearances';
   el.iconStatus.classList.remove('is-warn');
   el.iconInfo.textContent = state.iconFile
-    ? 'Includes the template’s iOS icon appearances. The preview shows its default artwork.'
-    : 'Includes the template’s iOS icon appearances. This template has no preview image.';
+    ? 'Includes iOS icon appearances. The preview shows the default artwork.'
+    : 'Includes iOS icon appearances.';
   el.iconRemove.hidden = false;
   el.iconChooseLabel.textContent = 'Replace';
 }
 
-async function setIcon(file, nativeIcon = null) {
+async function setIcon(file, nativeIcon = null, portableIcon = nativeIcon?.portable ?? null) {
   if (!file) {
     if (nativeIcon) {
       clearIcon({ silent: true });
       showNativeIcon(nativeIcon);
+      state.portableIcon = portableIcon;
       onFormChange();
+      return true;
     }
     return;
   }
@@ -952,6 +959,7 @@ async function setIcon(file, nativeIcon = null) {
   // File — a standard PNG when the fallback decoder was needed.
   state.iconFile = iconFile;
   state.nativeIcon = null;
+  state.portableIcon = portableIcon;
   state.iconUrl = url;
   state.iconDims = dims;
 
@@ -977,6 +985,7 @@ async function setIcon(file, nativeIcon = null) {
 
   bumpNewTile();
   onFormChange();
+  return true;
 }
 
 function clearIcon({ silent = false } = {}) {
@@ -989,6 +998,7 @@ function clearIcon({ silent = false } = {}) {
   if (state.iconUrl) URL.revokeObjectURL(state.iconUrl);
   state.iconFile = null;
   state.nativeIcon = null;
+  state.portableIcon = null;
   state.iconUrl = null;
   state.iconDims = null;
   el.iconPreviewImg.hidden = true;
@@ -1025,7 +1035,7 @@ function updateIconActions() {
     (Boolean(state.iconFile) || (!state.nativeIcon && Boolean(state.meta.iconDataUrl) && state.metaIconOk));
   el.iconEdit.disabled = !canEdit || state.busy || state.editingIcon || state.decodingIcon;
   el.iconEdit.title = canEdit
-    ? (state.nativeIcon ? 'Editing this preview creates a flat icon'
+    ? (state.nativeIcon || state.portableIcon ? 'Editing this preview creates a flat icon'
       : state.iconFile ? 'Crop, zoom or draw on your custom icon' : 'Start from the app’s current icon')
     : 'Choose an image (or load an .ipa with a readable icon) to edit it';
 }
@@ -1164,7 +1174,7 @@ function resetResult() {
 }
 
 async function runPatch() {
-  if (!state.meta || !state.file || state.busy || state.decodingIcon) return;
+  if (!state.meta || !state.file || state.busy || state.decodingIcon || state.presets.pendingIcon) return;
   hideError();
   const invalid = renderValidation();
   if (invalid) {
@@ -1770,7 +1780,6 @@ function pickSearchResult(index) {
 
 /** UI-only settings (which preset is active, auto-apply) — the presets themselves live in preset.js storage. */
 const PRESET_UI_KEY = 'ios-cloak.ui.presets.v1';
-const MAX_PRESET_FILE_BYTES = 12 * 1024 * 1024;
 const PRESET_SUFFIX_RE = /^\.?[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)*$/;
 const DEFAULT_PRESET_STATUS = el.presetStatus.innerHTML;
 
@@ -1810,9 +1819,9 @@ function setPresetStatus(text, tone = '') {
 
 /** Saved presets plus any imported ones that couldn't be stored (kept for this session). */
 function allPresets() {
-  const saved = state.presets.saved;
-  const savedIds = new Set(saved.map((p) => p.id));
-  return [...saved, ...state.presets.unsaved.filter((p) => !savedIds.has(p.id))];
+  const unsaved = state.presets.unsaved;
+  const unsavedIds = new Set(unsaved.map((p) => p.id));
+  return [...state.presets.saved.filter((p) => !unsavedIds.has(p.id)), ...unsaved];
 }
 
 function findPreset(id) {
@@ -1823,8 +1832,11 @@ function isStoredPreset(id) {
   return state.presets.saved.some((p) => p.id === id);
 }
 
-function refreshPresetList() {
-  state.presets.saved = listSavedPresets();
+async function refreshPresetList() {
+  const request = ++state.presets.listRequest;
+  const saved = await listBrowserPresets();
+  if (request !== state.presets.listRequest) return;
+  state.presets.saved = saved;
   const presets = allPresets();
   if (state.presets.activeId && !findPreset(state.presets.activeId)) state.presets.activeId = null;
 
@@ -1840,7 +1852,7 @@ function refreshPresetList() {
     const n = (seen.get(p.presetName) || 0) + 1;
     seen.set(p.presetName, n);
     let label = n > 1 ? `${p.presetName} (${n})` : p.presetName;
-    if (!isStoredPreset(p.id)) label += ' — not saved';
+    if (state.presets.unsaved.some((preset) => preset.id === p.id)) label += ' — not saved';
     options.push(makeOption(label, p.id));
   }
   el.presetSelect.replaceChildren(...options);
@@ -1854,7 +1866,7 @@ function updatePresetControls() {
   el.presetSelect.disabled = busy || el.presetSelect.options.length <= 1;
   el.presetExport.disabled = busy || !id;
   el.presetDelete.disabled = busy || !id;
-  el.presetSave.disabled = busy || !state.meta;
+  el.presetSave.disabled = busy || !state.meta || Boolean(state.presets.pendingIcon);
   el.presetImportBtn.classList.toggle('is-disabled', busy);
   el.presetImport.disabled = busy;
   el.presetAuto.checked = state.presets.autoApply;
@@ -1869,7 +1881,7 @@ function describeResolvedPreset(resolved, preset) {
   if (fields.version !== null) parts.push(`Version ${fields.version}`);
   if (fields.buildNumber !== null) parts.push(`Build ${fields.buildNumber}`);
   if (fields.minimumOsVersion !== null) parts.push(`iOS ${fields.minimumOsVersion}+`);
-  if (preset && preset.iconPngBase64) parts.push('Icon');
+  if (preset?.iconCatalog || preset?.iconPngBase64) parts.push('Icon');
   const opt = (v, on, off) => { if (v !== null) parts.push(v ? on : off); };
   opt(options.stripExtensions, 'Strip extensions', 'Keep extensions');
   opt(options.enableFileSharing, 'Files sharing on', 'Files sharing off');
@@ -1884,6 +1896,7 @@ function describeResolvedPreset(resolved, preset) {
  */
 async function applyPreset(preset, { auto = false } = {}) {
   if (!preset || !state.meta) return false;
+  const target = state.file;
   let resolved;
   try {
     resolved = resolvePresetForMeta(preset, state.meta);
@@ -1910,30 +1923,63 @@ async function applyPreset(preset, { auto = false } = {}) {
   }
 
   let iconProblem = null;
-  if (preset.iconPngBase64) {
+  let nativeIcon = null;
+  let portableIcon = null;
+  const iconRequest = state.iconReqId;
+  if (preset.iconCatalog) {
+    const request = {};
+    state.presets.pendingIcon = request;
+    onFormChange();
+    updatePresetControls();
+    setPresetStatus('Preparing preset icon…');
     try {
-      const png = presetIconToFile(preset);
-      if (png) {
-        const file = new File([png], iconFilenameFor(preset.presetName), { type: 'image/png', lastModified: Date.now() });
-        await setIcon(file);
-        flashed.push(el.iconPreviewImg.parentElement);
-      }
+      portableIcon = presetIconCatalog(preset);
+      nativeIcon = await preparePresetIcon(portableIcon, target);
+      if (!nativeIcon) throw new Error('The saved catalog has no matching icon.');
     } catch (err) {
       iconProblem = err;
+    } finally {
+      if (state.presets.pendingIcon === request) {
+        state.presets.pendingIcon = null;
+        onFormChange();
+        updatePresetControls();
+      }
+    }
+  }
+  if (state.file !== target || state.presets.activeId !== preset.id) return false;
+  if (iconRequest === state.iconReqId && (preset.iconPngBase64 || nativeIcon)) {
+    try {
+      const png = presetIconToFile(preset);
+      const file = png && new File([png], iconFilenameFor(preset.presetName), { type: 'image/png', lastModified: Date.now() });
+      const appliedIcon = await setIcon(file, nativeIcon, portableIcon);
+      if (appliedIcon) flashed.push(el.iconPreviewImg.parentElement);
+      else if (iconRequest + 1 === state.iconReqId && nativeIcon && state.presets.activeId === preset.id) {
+        await setIcon(null, nativeIcon, portableIcon);
+      }
+    } catch (err) {
+      if (nativeIcon && state.presets.activeId === preset.id) await setIcon(null, nativeIcon, portableIcon);
+      else iconProblem = err;
     }
   }
 
+  if (state.file !== target || state.presets.activeId !== preset.id) return false;
   onFormChange();
   bumpNewTile();
   flash(...flashed);
 
   const parts = describeResolvedPreset(resolved, preset);
   const appName = state.meta.appName || state.meta.executableName || 'this app';
-  setPresetStatus(
-    `${auto ? 'Auto-applied' : 'Applied'} “${preset.presetName}” to ${appName}${parts.length ? `: ${parts.join(' · ')}` : ' (it doesn’t change anything)'}.`,
-    'ok',
-  );
-  if (iconProblem) showError('Couldn’t apply the preset icon', `${errorMessage(iconProblem)} The other preset settings were applied.`);
+  if (iconProblem) {
+    const fallback = portableIcon && state.portableIcon === portableIcon && state.iconFile;
+    setPresetStatus(fallback
+      ? `Applied “${preset.presetName}” with its PNG. The saved icon appearances could not be merged into this IPA.`
+      : `Applied “${preset.presetName}”. Its saved icon could not be applied.`, 'warn');
+  } else {
+    setPresetStatus(
+      `${auto ? 'Auto-applied' : 'Applied'} “${preset.presetName}” to ${appName}${parts.length ? `: ${parts.join(' · ')}` : ' (it doesn’t change anything)'}.`,
+      'ok',
+    );
+  }
   return true;
 }
 
@@ -1952,7 +1998,7 @@ async function onPresetSelected() {
 
 /** Called right after a new .ipa has been inspected and the form reset. */
 async function onIpaLoadedPresets() {
-  refreshPresetList();
+  await refreshPresetList();
   const preset = findPreset(state.presets.activeId);
   if (state.presets.autoApply && preset) {
     await applyPreset(preset, { auto: true });
@@ -1991,12 +2037,12 @@ function exportSelectedPreset() {
   }
 }
 
-function deleteSelectedPreset() {
+async function deleteSelectedPreset() {
   const preset = findPreset(el.presetSelect.value);
   if (!preset) return;
   if (!window.confirm(`Delete the preset “${preset.presetName}” from this browser?\n\nYour current edits are not changed.`)) return;
   try {
-    deleteLocalPreset(preset.id);
+    if (isStoredPreset(preset.id)) await deleteBrowserPreset(preset.id);
   } catch (err) {
     showError('Couldn’t delete the preset', errorMessage(err));
     return;
@@ -2004,14 +2050,14 @@ function deleteSelectedPreset() {
   state.presets.unsaved = state.presets.unsaved.filter((p) => p.id !== preset.id);
   if (state.presets.activeId === preset.id) state.presets.activeId = null;
   savePresetUiPrefs();
-  refreshPresetList();
+  await refreshPresetList();
   setPresetStatus(`Deleted “${preset.presetName}”.`);
 }
 
 /** Store a preset locally; on failure keep it for this session and report why. */
-function storePreset(preset) {
+async function storePreset(preset) {
   try {
-    saveLocalPreset(preset);
+    await saveBrowserPreset(preset);
     state.presets.unsaved = state.presets.unsaved.filter((p) => p.id !== preset.id);
     return null;
   } catch (err) {
@@ -2025,20 +2071,17 @@ async function importPresetFile(file) {
   hideError();
   let preset;
   try {
-    if (file.size > MAX_PRESET_FILE_BYTES) {
-      throw new UserError('Preset too large', `“${file.name}” is ${formatBytes(file.size)}; presets are at most a few MB.`);
-    }
-    preset = parsePreset(await file.text());
+    preset = await readPresetFile(file);
   } catch (err) {
     showError('Couldn’t import the preset', errorMessage(err));
     return;
   } finally {
     el.presetImport.value = '';
   }
-  const storeError = storePreset(preset);
+  const storeError = await storePreset(preset);
   state.presets.activeId = preset.id;
   savePresetUiPrefs();
-  refreshPresetList();
+  await refreshPresetList();
   const applied = state.meta ? await applyPreset(preset) : false;
   if (!applied && !el.errorBanner.hidden) return;
   if (storeError) {
@@ -2085,6 +2128,7 @@ function collectPresetInput() {
     fields,
     options,
     iconFile: el.presetIncludeIcon.checked && state.iconFile ? state.iconFile : null,
+    iconCatalog: el.presetIncludeIcon.checked ? state.portableIcon : null,
   };
 }
 
@@ -2119,7 +2163,8 @@ function renderPresetSummary() {
   if (fields.version) chips.push(`Version ${fields.version}`);
   if (fields.buildNumber) chips.push(`Build ${fields.buildNumber}`);
   if (fields.minimumOsVersion) chips.push(`iOS ${fields.minimumOsVersion}+`);
-  if (input.iconFile) chips.push('Icon');
+  if (input.iconCatalog) chips.push('Icon with appearances');
+  else if (input.iconFile) chips.push('Icon');
   const onOff = [
     [options.stripExtensions, 'Strip extensions'],
     [options.enableFileSharing, 'Files sharing'],
@@ -2163,12 +2208,16 @@ function openPresetDialog() {
   setPresetBundleMode(bundleChanged ? 'exact' : 'none');
 
   const icon = state.iconFile;
-  el.presetIncludeIcon.disabled = !icon;
-  el.presetIncludeIcon.checked = Boolean(icon);
-  el.presetIconRow.classList.toggle('is-disabled', !icon);
-  el.presetIconHint.textContent = icon
-    ? `${icon.name || 'Custom icon'} · ${formatBytes(icon.size)} — stored as PNG inside the preset.`
-    : 'No custom icon selected — choose one in the App icon section to include it.';
+  const catalog = state.portableIcon;
+  const canIncludeIcon = Boolean(icon || catalog);
+  el.presetIncludeIcon.disabled = !canIncludeIcon;
+  el.presetIncludeIcon.checked = canIncludeIcon;
+  el.presetIconRow.classList.toggle('is-disabled', !canIncludeIcon);
+  el.presetIconHint.textContent = catalog
+    ? 'Includes the icon’s iOS appearances' + (icon ? ' and a PNG preview.' : '.')
+    : icon
+      ? `${icon.name || 'Custom icon'} · ${formatBytes(icon.size)} — stored as PNG inside the preset.`
+      : 'Choose an icon in the App icon section to include it.';
 
   renderPresetSummary();
   openDialog(el.presetDialog);
@@ -2206,12 +2255,12 @@ async function submitPresetDialog() {
     return;
   }
 
-  const storeError = storePreset(preset);
+  const storeError = await storePreset(preset);
   state.presets.saving = false;
   state.presets.lastSaved = preset;
   state.presets.activeId = preset.id;
   savePresetUiPrefs();
-  refreshPresetList();
+  await refreshPresetList();
 
   el.presetEdit.hidden = true;
   el.presetSaved.hidden = false;

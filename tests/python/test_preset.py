@@ -22,6 +22,7 @@ from PIL import Image
 
 import ios_cloak
 from ios_cloak import cli, preset as preset_mod
+from ios_cloak.asset_catalog import IconCatalog
 from ios_cloak.core import IpaMetadata, PatchOptions
 from ios_cloak.preset import (
     Preset,
@@ -88,6 +89,19 @@ class TempDirCase(unittest.TestCase):
 
 # --------------------------------------------------------------------------- #
 class SchemaTests(unittest.TestCase):
+    def test_portable_catalog_and_png_round_trip(self):
+        # Only the format header is needed to exercise preset serialization.
+        catalog = IconCatalog(b"BOMStore" + bytes(24), "AppIcon")
+        payload = dict(WEB_PRESET, iconCatalog={
+            "name": catalog.name, "carBase64": base64.b64encode(catalog.data).decode(),
+        })
+        preset = preset_from_dict(payload)
+        self.assertEqual(preset.icon_catalog, catalog)
+        self.assertEqual(preset.icon_bytes, ICON_PNG)
+        self.assertEqual(preset_to_dict(preset), payload)
+        with self.assertRaisesRegex(PresetError, "unreadable"):
+            preset_from_dict(dict(payload, iconCatalog={"name": "AppIcon", "carBase64": ICON_B64}))
+
     def test_web_preset_parses(self):
         p = preset_from_dict(WEB_PRESET)
         self.assertEqual(p, Preset(

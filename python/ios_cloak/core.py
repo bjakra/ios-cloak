@@ -28,11 +28,11 @@ import tempfile
 import time
 import zipfile
 import zlib
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Callable
 
-from .asset_catalog import NativeIcon, copy_catalog_icon
+from .asset_catalog import IconCatalog, NativeIcon, copy_catalog_icon
 
 __all__ = [
     "ICON_SPECS",
@@ -804,33 +804,86 @@ def inspect_ipa(ipa_path: str | Path) -> IpaMetadata:
     )
 
 
+def _read_icon_catalog(path: Path) -> tuple[str, bytes | None]:
+    with _open_zip(path) as archive:
+        names = archive.namelist()
+        app_dir = _find_app_dir(names)
+        info_name = app_dir + "Info.plist"
+        info = _load_plist(archive.read(info_name), info_name)
+        icon_name = ""
+        for key in ("CFBundleIcons", "CFBundleIcons~ipad"):
+            icons = info.get(key)
+            primary = icons.get("CFBundlePrimaryIcon") if isinstance(icons, dict) else None
+            if isinstance(primary, dict):
+                icon_name = _as_str(primary.get("CFBundleIconName"))
+            if icon_name:
+                break
+        car = app_dir + "Assets.car"
+        return icon_name or _as_str(info.get("CFBundleIconName")), archive.read(car) if car in names else None
+
+
+# Info.plist hints that describe the target's own flat icon. Known-good Icon Composer
+# builds never carry them, and leaving them beside a copied layered catalog icon can
+# make iOS render a flat image instead of the icon stack.
+_FLAT_ICON_HINTS = ("CFBundleIconUsesAutomaticDarkModeVariant", "UIPrerenderedIcon")
+
+
+def _point_primary_icon_at_catalog(info: dict, name: str, *, has_loose_icons: bool) -> None:
+    """Make every primary-icon reference resolve to the copied catalog icon ``name``.
+
+    Alternate icons and unrelated primary-icon keys are kept. Loose PNG fallbacks point
+    at the generated ``Cloak*`` files when there are any; otherwise the target's stale
+    loose references are removed so iOS falls back to the catalog's own flat rendition.
+    """
+    for key, defaults in (("CFBundleIcons", _ICONS_IPHONE), ("CFBundleIcons~ipad", _ICONS_IPAD)):
+        icons = info.get(key)
+        icons = dict(icons) if isinstance(icons, dict) else {}
+        primary = icons.get("CFBundlePrimaryIcon")
+        primary = dict(primary) if isinstance(primary, dict) else {}
+        for hint in _FLAT_ICON_HINTS:
+            primary.pop(hint, None)
+        primary["CFBundleIconName"] = name
+        if has_loose_icons:
+            files = defaults["CFBundlePrimaryIcon"]["CFBundleIconFiles"]
+            primary["CFBundleIconFiles"] = ["Cloak" + file for file in files]
+        else:
+            primary.pop("CFBundleIconFiles", None)
+        icons["CFBundlePrimaryIcon"] = primary
+        info[key] = icons
+    for hint in _FLAT_ICON_HINTS:
+        info.pop(hint, None)
+    if "CFBundleIconName" in info:
+        info["CFBundleIconName"] = name
+    for key, value in (("CFBundleIconFile", "CloakAppIcon60x60"), ("CFBundleIconFiles", ["CloakAppIcon60x60"])):
+        if key in info:
+            if has_loose_icons:
+                info[key] = value
+            else:
+                del info[key]
+
+
 def prepare_template_icon(template: Path, target: Path) -> NativeIcon | None:
     """Prepare a localized archive edit without reading template executable bytes."""
-    def read_catalog(path):
-        with _open_zip(path) as archive:
-            names = archive.namelist()
-            app_dir = _find_app_dir(names)
-            info_name = app_dir + "Info.plist"
-            info = _load_plist(archive.read(info_name), info_name)
-            icon_name = ""
-            for key in ("CFBundleIcons", "CFBundleIcons~ipad"):
-                icons = info.get(key)
-                primary = icons.get("CFBundlePrimaryIcon") if isinstance(icons, dict) else None
-                if isinstance(primary, dict):
-                    icon_name = _as_str(primary.get("CFBundleIconName"))
-                if icon_name:
-                    break
-            car = app_dir + "Assets.car"
-            return icon_name or _as_str(info.get("CFBundleIconName")), archive.read(car) if car in names else None
-
-    name, donor = read_catalog(template)
+    name, donor = _read_icon_catalog(template)
     if not name or donor is None:
         return None
-    current_name, destination = read_catalog(target)
+    native = prepare_preset_icon(IconCatalog(donor, name), target)
+    if native is None:
+        return None
     try:
-        return copy_catalog_icon(donor, destination, name, current_name)
+        isolated = copy_catalog_icon(donor, None, name, "")
+    except (ValueError, KeyError, IndexError, struct.error):
+        return native
+    return replace(native, portable=IconCatalog(isolated.data, isolated.name)) if isolated else native
+
+
+def prepare_preset_icon(catalog: IconCatalog, target: Path) -> NativeIcon | None:
+    """Merge a stored icon catalog into the current IPA."""
+    current_name, destination = _read_icon_catalog(target)
+    try:
+        return copy_catalog_icon(catalog.data, destination, catalog.name, current_name)
     except (ValueError, KeyError, IndexError, struct.error) as exc:
-        raise IpaError("The template icon catalog could not be merged.") from exc
+        raise IpaError("The icon catalog could not be merged into this IPA.") from exc
 
 
 def patch_ipa(
@@ -969,25 +1022,7 @@ def patch_ipa(
         native_icon = options.native_icon
         if native_icon is not None:
             replacements[app_dir + "Assets.car"] = native_icon.data
-            for key in ("CFBundleIcons", "CFBundleIcons~ipad"):
-                current = info.get(key)
-                info[key] = current if isinstance(current, dict) else {}
-                primary = info[key].get("CFBundlePrimaryIcon")
-                info[key]["CFBundlePrimaryIcon"] = primary if isinstance(primary, dict) else {}
-                info[key]["CFBundlePrimaryIcon"]["CFBundleIconName"] = native_icon.name
-                if icons:
-                    defaults = _ICONS_IPHONE if key == "CFBundleIcons" else _ICONS_IPAD
-                    files = defaults["CFBundlePrimaryIcon"]["CFBundleIconFiles"]
-                    info[key]["CFBundlePrimaryIcon"] = {
-                        "CFBundleIconName": native_icon.name,
-                        "CFBundleIconFiles": ["Cloak" + name for name in files],
-                    }
-            if "CFBundleIconName" in info:
-                info["CFBundleIconName"] = native_icon.name
-            if icons and "CFBundleIconFile" in info:
-                info["CFBundleIconFile"] = "CloakAppIcon60x60"
-            if icons and "CFBundleIconFiles" in info:
-                info["CFBundleIconFiles"] = ["CloakAppIcon60x60"]
+            _point_primary_icon_at_catalog(info, native_icon.name, has_loose_icons=bool(icons))
             for filename, data in icons.items():
                 replacements[app_dir + "Cloak" + filename] = data
             summary.append("Copied layered template icon" if native_icon.layered else "Copied template icon appearances")

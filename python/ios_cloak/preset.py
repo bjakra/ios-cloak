@@ -33,6 +33,9 @@ Rules:
   already ends with it. It only applies when ``bundleId`` is not set.
 * ``iconPngBase64`` is plain base64 (standard alphabet, padded) of a PNG file
   of at most 8 MB. When reading, a ``data:...;base64,`` prefix is accepted.
+* Optional ``iconCatalog`` holds the asset ``name`` and ``carBase64`` for an
+  isolated iOS icon catalog of at most 64 MB. The PNG can serve as its preview
+  and fallback.
 * Writers emit every key above, in this order, normalised exactly like
   ``web/js/preset.js`` (trimmed text, collapsed name whitespace,
   ``createdAt`` re-emitted in ``toISOString()`` form, canonical base64).
@@ -56,7 +59,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from .core import IpaMetadata, PatchOptions
+from .asset_catalog import IconCatalog
+from .core import IpaError, IpaMetadata, PatchOptions, prepare_preset_icon
 
 __all__ = [
     "PRESET_EXTENSION",
@@ -80,8 +84,9 @@ __all__ = [
 # Limits and patterns deliberately mirror web/js/preset.js.
 SCHEMA_VERSION = 1
 PRESET_EXTENSION = ".cloakpreset"
-MAX_PRESET_BYTES = 12 * 1024 * 1024
 MAX_ICON_BYTES = 8 * 1024 * 1024
+MAX_CATALOG_BYTES = 64 * 1024 * 1024
+MAX_PRESET_BYTES = (MAX_ICON_BYTES + MAX_CATALOG_BYTES) * 4 // 3 + 32 * 1024
 MAX_NAME_LENGTH = 120
 MAX_FIELD_LENGTH = 255
 MAX_STORED_ICON_SIDE = 2048
@@ -132,6 +137,7 @@ class Preset:
     remove_supported_devices: bool | None = None
     strip_code_signature: bool | None = None
     icon_bytes: bytes | None = None
+    icon_catalog: IconCatalog | None = None
 
 
 # --------------------------------------------------------------------------- #
@@ -313,7 +319,38 @@ def _norm_icon(value: Any) -> str | None:
     return base64.b64encode(data).decode("ascii")
 
 
-def _normalize(data: Any) -> dict:
+def _decode_catalog(raw: Any) -> IconCatalog | None:
+    if raw is None:
+        return None
+    if not isinstance(raw, dict) or not isinstance(raw.get("carBase64"), str):
+        raise PresetError("'iconCatalog' must contain an icon name and base64 catalog data")
+    name = raw.get("name")
+    if (not isinstance(name, str) or not name.strip()
+            or len(name.encode("utf-16-le", "surrogatepass")) // 2 > MAX_FIELD_LENGTH
+            or any(ord(char) < 32 for char in name)):
+        raise PresetError("The preset’s icon catalog needs a valid icon name")
+    text = re.sub(r"\s+", "", raw["carBase64"])
+    if len(text) > ((MAX_CATALOG_BYTES + 2) // 3) * 4:
+        raise PresetError("The preset’s icon catalog is too large (over 64 MB)")
+    if not text or not _BASE64_RE.fullmatch(text) or ("=" in text and len(text) % 4):
+        raise PresetError("The preset’s icon catalog contains invalid base64 data")
+    try:
+        padded = text if "=" in text else text + "=" * (-len(text) % 4)
+        data = base64.b64decode(padded, validate=True)
+    except binascii.Error as exc:
+        raise PresetError("The preset’s icon catalog contains invalid base64 data") from exc
+    if len(data) > MAX_CATALOG_BYTES:
+        raise PresetError("The preset’s icon catalog is too large (over 64 MB)")
+    if len(data) < 32 or not data.startswith(b"BOMStore"):
+        raise PresetError("The preset’s icon catalog is unreadable")
+    return IconCatalog(data, name)
+
+
+def _encode_catalog(catalog: IconCatalog) -> dict[str, str]:
+    return {"name": catalog.name, "carBase64": base64.b64encode(catalog.data).decode("ascii")}
+
+
+def _normalize(data: Any) -> tuple[dict, IconCatalog | None]:
     """Validate a preset JSON value and return its canonical v1 form."""
     if not isinstance(data, dict):
         raise PresetError("Not a valid .cloakpreset file (expected a JSON object)")
@@ -328,7 +365,7 @@ def _normalize(data: Any) -> dict:
                 "newer version of iOS Cloak"
             )
         raise PresetError(f"Unsupported preset schemaVersion: {json.dumps(version)}")
-    return {
+    canonical = {
         "schemaVersion": SCHEMA_VERSION,
         "id": _norm_id(data.get("id")),
         "presetName": _norm_name(data.get("presetName")),
@@ -337,6 +374,7 @@ def _normalize(data: Any) -> dict:
         "options": _norm_options(data.get("options")),
         "iconPngBase64": _norm_icon(data.get("iconPngBase64")),
     }
+    return canonical, _decode_catalog(data.get("iconCatalog"))
 
 
 def preset_to_dict(preset: Preset) -> dict:
@@ -352,7 +390,10 @@ def preset_to_dict(preset: Preset) -> dict:
         value = getattr(preset, attr)
         if value is not None and not isinstance(value, bool):
             raise PresetError(f"{attr} must be True, False or None")
-    return _normalize({
+    catalog = preset.icon_catalog
+    if catalog and len(catalog.data) > MAX_CATALOG_BYTES:
+        raise PresetError("The preset’s icon catalog is too large (over 64 MB)")
+    canonical, catalog = _normalize({
         "schemaVersion": SCHEMA_VERSION,
         "id": preset.id,
         "presetName": preset.preset_name,
@@ -360,12 +401,16 @@ def preset_to_dict(preset: Preset) -> dict:
         "fields": {key: getattr(preset, attr) for attr, key in _FIELD_KEYS},
         "options": {key: getattr(preset, attr) for attr, key in _OPTION_KEYS},
         "iconPngBase64": base64.b64encode(icon).decode("ascii") if icon else None,
+        "iconCatalog": _encode_catalog(catalog) if catalog else None,
     })
+    if catalog is not None:
+        canonical["iconCatalog"] = _encode_catalog(catalog)
+    return canonical
 
 
 def preset_from_dict(data: Any) -> Preset:
     """Validate a parsed ``.cloakpreset`` JSON value and build a :class:`Preset`."""
-    canon = _normalize(data)
+    canon, catalog = _normalize(data)
     fields, options = canon["fields"], canon["options"]
     icon = canon["iconPngBase64"]
     return Preset(
@@ -373,6 +418,7 @@ def preset_from_dict(data: Any) -> Preset:
         id=canon["id"],
         created_at=canon["createdAt"],
         icon_bytes=base64.b64decode(icon) if icon else None,
+        icon_catalog=catalog,
         **{attr: fields[key] for attr, key in _FIELD_KEYS},
         **{attr: options[key] for attr, key in _OPTION_KEYS},
     )
@@ -470,6 +516,8 @@ def preset_to_patch_options(
     preset: Preset,
     metadata: IpaMetadata | None = None,
     icon_out_path: Path | None = None,
+    *,
+    target_ipa: Path | None = None,
 ) -> PatchOptions:
     """Turn ``preset`` into :class:`PatchOptions` for :func:`ios_cloak.patch_ipa`.
 
@@ -478,6 +526,7 @@ def preset_to_patch_options(
       Without metadata the bundle ID is left unchanged, as in the Web App.
     * ``icon_bytes`` is written to ``icon_out_path`` (if given) and used as the
       icon. Without ``icon_out_path`` the preset's icon is not applied.
+    * A stored icon catalog is merged into ``target_ipa`` when supplied.
     * Unset (``None``) options fall back to the :class:`PatchOptions` defaults.
     """
     template_id = metadata.bundle_id if metadata is not None else None
@@ -497,6 +546,14 @@ def preset_to_patch_options(
         icon_path.parent.mkdir(parents=True, exist_ok=True)
         icon_path.write_bytes(preset.icon_bytes)
         options.icon_path = icon_path
+    if preset.icon_catalog is not None and target_ipa is not None:
+        try:
+            options.native_icon = prepare_preset_icon(preset.icon_catalog, target_ipa)
+            if options.native_icon is None:
+                raise IpaError("The saved catalog has no matching icon.")
+        except IpaError as exc:
+            if options.icon_path is None:
+                raise PresetError(str(exc)) from exc
     return options
 
 
