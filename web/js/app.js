@@ -2303,6 +2303,35 @@ function initDragAndDrop() {
 /* Wiring                                                                     */
 /* -------------------------------------------------------------------------- */
 
+function initSiteInfo() {
+  const details = $('.site-info details');
+  const panel = $('p', details);
+  const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)');
+  let closing = false;
+
+  $('summary', details).addEventListener('click', (event) => {
+    if (closing) {
+      event.preventDefault();
+      return;
+    }
+    if (!details.open || reducedMotion.matches) return;
+
+    const opening = panel.getAnimations?.().find((animation) => animation.animationName === 'rise');
+    if (!opening) return;
+
+    // Keep the disclosure open until its panel has finished animating out.
+    event.preventDefault();
+    closing = true;
+    opening.reverse();
+    const finish = () => {
+      details.open = false;
+      opening.playbackRate = 1;
+      closing = false;
+    };
+    opening.finished.then(finish, finish);
+  });
+}
+
 function init() {
   // iOS Safari greys out .ipa files when `accept` lists extensions without a
   // registered UTI, so let the user pick anything and validate ourselves.
@@ -2419,6 +2448,7 @@ function init() {
 
   initDragAndDrop();
   initPresets();
+  initSiteInfo();
 
   window.addEventListener('unhandledrejection', (e) => {
     console.error(e.reason);
