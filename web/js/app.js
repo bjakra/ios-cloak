@@ -1266,14 +1266,14 @@ const TPL_KEYS = [...TPL_TEXT_KEYS, 'icon', 'fileSharing'];
 const TPL_SOURCES = {
   ipa: {
     keys: TPL_KEYS,
-    // Bundle ID is opt-in everywhere: it changes install behaviour.
+    // Keep the existing ID unless the user selects Bundle ID from the other IPA.
     defaults: new Set(['appName', 'icon', 'version', 'buildNumber', 'minimumOsVersion', 'fileSharing']),
     noun: 'this .ipa',
     title: 'Copy from another .ipa',
   },
   appstore: {
     keys: ['appName', 'bundleId', 'icon', 'version', 'minimumOsVersion'],
-    defaults: new Set(['appName', 'icon', 'version']),
+    defaults: new Set(['appName', 'bundleId', 'icon', 'version']),
     noun: 'this App Store listing',
     title: 'Copy from the App Store',
   },
@@ -2116,21 +2116,14 @@ function openPresetDialog() {
     ? active.presetName
     : `${valueOf('appName') || state.meta.appName || 'My'} preset`.trim();
 
-  // Default bundle mode mirrors what the user did to the bundle ID.
+  // Save the entered ID verbatim unless the user selects a relative suffix.
   const orig = originalOf('bundleId');
   const cur = valueOf('bundleId');
+  const bundleChanged = isChanged('bundleId');
   el.presetBundleExact.disabled = !cur;
   el.presetExactValue.textContent = cur || 'No bundle ID entered';
-  if (isChanged('bundleId') && orig && cur.startsWith(`${orig}.`)) {
-    el.presetSuffix.value = cur.slice(orig.length);
-    setPresetBundleMode('suffix');
-  } else if (isChanged('bundleId')) {
-    el.presetSuffix.value = '.clone';
-    setPresetBundleMode('exact');
-  } else {
-    el.presetSuffix.value = '.clone';
-    setPresetBundleMode('none');
-  }
+  el.presetSuffix.value = orig && cur.startsWith(`${orig}.`) ? cur.slice(orig.length) : '.clone';
+  setPresetBundleMode(bundleChanged ? 'exact' : 'none');
 
   const icon = state.iconFile;
   el.presetIncludeIcon.disabled = !icon;
