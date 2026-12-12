@@ -1073,6 +1073,7 @@ class IpaEditor(QMainWindow):
         for key, label in EDIT_FIELDS:
             entry = QLineEdit()
             entry.setPlaceholderText("Keep current")
+            entry.setToolTip("Leave blank to keep the original value.")
             entry.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
             self.fields[key] = entry
             if key == "bundle_id":
@@ -1130,6 +1131,7 @@ class IpaEditor(QMainWindow):
         self.progress = QProgressBar()
         self.progress.setRange(0, 100)
         self.progress.setValue(0)
+        self.progress.hide()
         progress.addWidget(self.progress)
         row.addLayout(progress, 1)
         self.patch = _button("Patch && Save IPA…", self._patch_and_save)
@@ -1319,9 +1321,11 @@ class IpaEditor(QMainWindow):
         self, work: Callable[[Progress], object], success: Callable, title: str, *, patch: bool = False,
     ) -> None:
         self._busy = True
+        self.progress.setVisible(patch)
         self._refresh_controls()
 
         def idle() -> None:
+            self.progress.hide()
             self._busy = False
             self._refresh_controls()
 
@@ -1361,8 +1365,9 @@ class IpaEditor(QMainWindow):
             if key == "has_assets_car":
                 value = "Present" if value else "Absent"
             label.setText(str(value) if value != "" else "—")
-        for entry in self.fields.values():
+        for key, entry in self.fields.items():
             entry.clear()
+            entry.setPlaceholderText(getattr(metadata, key) or "Keep current")
         self._clear_icon()
         self.status.setText("Ready to patch.")
         self.log.appendPlainText(f"Loaded {path.name}")

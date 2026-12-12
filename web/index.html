@@ -58,8 +58,8 @@
     <!-- ============ Landing / file picker ============ -->
     <section class="landing" id="landing" aria-labelledby="hero-title">
       <div class="hero">
-        <h1 class="hero__title" id="hero-title">Clone, rename &amp; re-icon<br class="hide-sm"> any iOS app.</h1>
-        <p class="hero__lead">Change an <code>.ipa</code>’s name, bundle ID, icon and version — then sideload it next to the original. No uploads, no accounts, no installs.</p>
+        <h1 class="hero__title" id="hero-title">Rename or clone an iOS app</h1>
+        <p class="hero__lead">Edit the name, icon or version. Change the bundle ID to install a copy alongside the original.</p>
       </div>
 
       <label class="dropzone" id="dropzone" for="ipa-input">
@@ -67,14 +67,14 @@
         <span class="dropzone__icon" aria-hidden="true">
           <svg viewBox="0 0 24 24"><path d="M12 15V4m0 0L7.5 8.5M12 4l4.5 4.5M4 15v3a2 2 0 002 2h12a2 2 0 002-2v-3"/></svg>
         </span>
-        <span class="dropzone__title" id="dropzone-title"><span class="show-pointer">Drop an <strong>.ipa</strong> here or </span><span class="dropzone__cta">choose a file</span></span>
-        <span class="dropzone__hint" id="dropzone-hint">Decrypted IPA files only · Works offline once loaded</span>
+        <span class="dropzone__title" id="dropzone-title"><span class="dropzone__cta">Choose an IPA</span><span class="show-pointer"> or drop it here</span></span>
+        <span class="dropzone__hint" id="dropzone-hint">Use a decrypted .ipa file</span>
         <span class="dropzone__loading" aria-hidden="true"><span class="spinner"></span> Reading app bundle…</span>
       </label>
 
       <p class="privacy-note">
         <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3l7.5 3v5.5c0 4.6-3.2 8.4-7.5 9.5-4.3-1.1-7.5-4.9-7.5-9.5V6L12 3z"/><path d="M9 12l2 2 4-4"/></svg>
-        <span><strong>100% client-side, your IPA never leaves your device.</strong> All unzipping, editing and re-zipping happens inside this browser tab.</span>
+        <span>Your IPA stays on this device. Editing works offline once loaded.</span>
       </p>
 
       <ul class="features" aria-label="Features">
@@ -124,7 +124,7 @@
             <label class="btn btn--ghost btn--sm" id="preset-import-btn" for="preset-import">
               <input class="visually-hidden" type="file" id="preset-import" accept=".cloakpreset,.json,application/json">
               <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v11m0 0l-4.5-4.5M12 15l4.5-4.5M4 17v2a2 2 0 002 2h12a2 2 0 002-2v-2"/></svg>
-              Import .cloakpreset…
+              Import preset…
             </label>
             <button type="button" class="btn btn--ghost btn--sm" id="preset-export" disabled>
               <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 15V4m0 0L7.5 8.5M12 4l4.5 4.5M4 17v2a2 2 0 002 2h12a2 2 0 002-2v-2"/></svg>
