@@ -25,6 +25,7 @@ import {
   isPlistDict,
 } from './bplist.js';
 import { generateIcons, normalizePng, crc32, ICON_SPECS } from './icon.js';
+import { copyCatalogIcon } from './asset-catalog.js';
 
 export const FFLATE_URL = 'https://cdn.jsdelivr.net/npm/fflate@0.8.2/esm/browser.js';
 
@@ -500,6 +501,11 @@ export function rebaseBundleId(current, oldId, newId, dirName) {
   return `${newId}.${sanitizeBundleComponent(dirName)}`;
 }
 
+function iconAssetName(info) {
+  return str(info.CFBundleIcons?.CFBundlePrimaryIcon?.CFBundleIconName ||
+    info['CFBundleIcons~ipad']?.CFBundlePrimaryIcon?.CFBundleIconName || info.CFBundleIconName);
+}
+
 function findIconCandidates(entries, appDir, info) {
   const rootFiles = new Map();
   for (const e of entries) {
@@ -788,6 +794,23 @@ export async function inspectIpa(ipaData, deps = {}) {
   };
 }
 
+/** Prepare a native icon for a specific target IPA, including encrypted templates. */
+export async function prepareTemplateIcon(template, target, deps = {}) {
+  const zipLib = await getZipLib(deps.zipLib);
+  const read = async (archive) => {
+    const bytes = await toBytes(archive);
+    const { entries } = readZip(bytes);
+    const { appDir, infoEntry } = locateApp(entries);
+    const { value: info } = readPlist(readEntry(bytes, infoEntry, zipLib));
+    const car = entries.find((entry) => entry.name === appDir + 'Assets.car');
+    return { name: iconAssetName(info), car: car && readEntry(bytes, car, zipLib) };
+  };
+  const source = await read(template);
+  if (!source.name || !source.car) return null;
+  const dest = await read(target);
+  return copyCatalogIcon(source.car, dest.car, source.name, dest.name);
+}
+
 /* ------------------------------------------------------------------ */
 /* Public API: patchIpa                                                */
 /* ------------------------------------------------------------------ */
@@ -846,6 +869,7 @@ export async function patchIpa(ipaData, options = {}, onProgress) {
   const removeSupportedDevices = options.removeSupportedDevices === true;
   const stripCodeSignature = options.stripCodeSignature !== false;
   const iconFile = options.iconFile || null;
+  const nativeIcon = options.nativeIcon || null;
 
   if (bundleId && !BUNDLE_ID_RE.test(bundleId)) {
     throw new Error(`Invalid bundle identifier "${bundleId}". Use letters, digits, hyphens and dots (e.g. com.example.app).`);
@@ -995,30 +1019,53 @@ export async function patchIpa(ipaData, options = {}, onProgress) {
   }
 
   // --- §2.5 Icon ---------------------------------------------------------------
+  if (nativeIcon) {
+    const name = appDir + 'Assets.car';
+    if (entries.some((entry) => entry.name === name)) replaced.set(name, nativeIcon.data);
+    else added.push({ name, data: nativeIcon.data });
+    for (const key of ['CFBundleIcons', 'CFBundleIcons~ipad']) {
+      const current = isPlistDict(info[key]) ? info[key] : {};
+      const primary = isPlistDict(current.CFBundlePrimaryIcon) ? current.CFBundlePrimaryIcon : {};
+      info[key] = { ...current, CFBundlePrimaryIcon: { ...primary, CFBundleIconName: nativeIcon.name } };
+    }
+    if (Object.hasOwn(info, 'CFBundleIconName')) info.CFBundleIconName = nativeIcon.name;
+    summary.push(nativeIcon.layered ? 'Copied layered template icon' : 'Copied template icon appearances');
+  }
   if (iconFile) {
     progress(22, 'Generating app icons…');
     await yieldToUi();
     const icons = await generateIcons(iconFile, { codec: zipLib });
     for (const icon of icons) {
-      const name = appDir + icon.name;
+      const name = appDir + (nativeIcon ? 'Cloak' + icon.name : icon.name);
       for (const e of entries) if (e.name === name) removed.add(name);
       added.push({ name, data: icon.bytes });
     }
-    for (const k of ['CFBundleIconName', 'CFBundleIconFile', 'CFBundleIconFiles']) delete info[k];
-    info.CFBundleIcons = {
-      CFBundlePrimaryIcon: {
-        CFBundleIconFiles: ['AppIcon60x60'],
-        UIPrerenderedIcon: true,
-      },
-    };
-    info['CFBundleIcons~ipad'] = {
-      CFBundlePrimaryIcon: {
-        CFBundleIconFiles: ['AppIcon60x60', 'AppIcon76x76', 'AppIcon83.5x83.5'],
-        UIPrerenderedIcon: true,
-      },
-    };
-    const hasCar = entries.some((e) => e.name === appDir + 'Assets.car');
-    summary.push(`Replaced app icon (${icons.map((i) => `${i.size}px`).join(', ')})${hasCar ? '; Assets.car preserved' : ''}`);
+    if (nativeIcon) {
+      for (const [key, files] of [
+        ['CFBundleIcons', ['CloakAppIcon60x60']],
+        ['CFBundleIcons~ipad', ['CloakAppIcon60x60', 'CloakAppIcon76x76', 'CloakAppIcon83.5x83.5']],
+      ]) {
+        info[key].CFBundlePrimaryIcon = { CFBundleIconName: nativeIcon.name, CFBundleIconFiles: files };
+      }
+      if (Object.hasOwn(info, 'CFBundleIconFile')) info.CFBundleIconFile = 'CloakAppIcon60x60';
+      if (Object.hasOwn(info, 'CFBundleIconFiles')) info.CFBundleIconFiles = ['CloakAppIcon60x60'];
+    } else {
+      for (const k of ['CFBundleIconName', 'CFBundleIconFile', 'CFBundleIconFiles']) delete info[k];
+      info.CFBundleIcons = {
+        CFBundlePrimaryIcon: {
+          CFBundleIconFiles: ['AppIcon60x60'],
+          UIPrerenderedIcon: true,
+        },
+      };
+      info['CFBundleIcons~ipad'] = {
+        CFBundlePrimaryIcon: {
+          CFBundleIconFiles: ['AppIcon60x60', 'AppIcon76x76', 'AppIcon83.5x83.5'],
+          UIPrerenderedIcon: true,
+        },
+      };
+      const hasCar = entries.some((e) => e.name === appDir + 'Assets.car');
+      summary.push(`Replaced app icon (${icons.map((i) => `${i.size}px`).join(', ')})${hasCar ? '; Assets.car preserved' : ''}`);
+    }
     progress(40, 'Icons generated');
   }
 

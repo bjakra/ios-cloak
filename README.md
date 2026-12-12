@@ -10,8 +10,8 @@ Edit iOS `.ipa` files on the fly — change app name, bundle identifier (for sid
 - **Change Bundle Identifier**: Updates `CFBundleIdentifier` in the main app and automatically re-prefixes `PlugIns/*.appex` and `Watch/*.app` (or strips them).
 - **Replace App Icon**: Generates standard iOS icon sizes (`120×120`, `180×180`, `152×152`, `167×167`, `1024×1024`), writes `CFBundleIcons` / `CFBundleIcons~ipad`, and removes `CFBundleIconName` so iOS uses your custom icon instead of `Assets.car` without breaking in-app graphics.
 - **Built-in Icon Photo Editor**: Auto-trim uniform/transparent margins, manual drag-to-crop/snip, rotate & flip, brush/eraser/shape/background fill drawing, iOS squircle mask preview, and undo/redo.
-- **Copy from Template `.ipa`**: Inspect a second `.ipa` (including FairPlay-encrypted App Store `.ipa` files with `iTunesArtwork` fallback) and selectively copy its name, bundle ID, icon, version, build, min iOS, or Files sharing.
-- **App Store Template Search**: Search Apple's public App Store catalog (zero Apple login required) and selectively copy any app's name, bundle ID, 1024×1024 icon, version, or minimum iOS version.
+- **Copy from Template `.ipa`**: Copy selected settings and the app icon from a second IPA. Compatible asset catalogs preserve Liquid Glass layers and authored dark and tinted appearances. The template can be FairPlay-encrypted because its icon resources are read separately from its executable.
+- **App Store Template Search**: Search Apple's public App Store catalog and copy the app's name, bundle ID, listing artwork, version, or minimum iOS version. To copy native icon appearances, use the app's IPA as the template.
 - **Custom iOS Options**:
   - Strip `PlugIns/` and `Watch/` extensions (saves App ID slots for free Apple IDs)
   - Enable Files app sharing (`UIFileSharingEnabled` + `LSSupportsOpeningDocumentsInPlace`)

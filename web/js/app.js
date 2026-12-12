@@ -4,7 +4,7 @@
  * Pure DOM glue around the engine in ./ipa-patcher.js (SPEC.md §3).
  * Everything runs locally in the browser tab; nothing is uploaded.
  */
-import { inspectIpa, patchIpa } from './ipa-patcher.js';
+import { inspectIpa, patchIpa, prepareTemplateIcon } from './ipa-patcher.js';
 import { openIconEditor } from './icon-editor.js';
 import { decodeImageToPngFile } from './image-decode.js';
 import { searchAppStore, fetchAppStoreIcon } from './appstore.js';
@@ -189,6 +189,7 @@ const state = {
   meta: null,          // inspectIpa() result
   metaIconOk: false,   // whether meta.iconDataUrl actually decoded
   iconFile: null,      // custom icon File
+  nativeIcon: null,    // prepared template catalog for the loaded target
   iconUrl: null,       // object URL for custom icon preview
   iconDims: null,      // { w, h }
   template: null,      // { meta, fileName, iconOk } for the "Copy from another .ipa" dialog
@@ -704,6 +705,7 @@ function collectOptions() {
     removeSupportedDevices: el.optDevices.checked,
     stripCodeSignature: el.optCodesig.checked,
     iconFile: state.iconFile || null,
+    nativeIcon: state.nativeIcon,
   };
   for (const key of TEXT_FIELDS) {
     if (isChanged(key)) options[key] = valueOf(key);
@@ -715,7 +717,7 @@ function signatureOf(options) {
   const icon = options.iconFile
     ? `${options.iconFile.name}|${options.iconFile.size}|${options.iconFile.lastModified}`
     : null;
-  return JSON.stringify({ ...options, iconFile: icon });
+  return JSON.stringify({ ...options, iconFile: icon, nativeIcon: options.nativeIcon?.revision ?? null });
 }
 
 function renderChanges(options) {
@@ -726,7 +728,8 @@ function renderChanges(options) {
   if (options.version) add(`Version ${options.version}`);
   if (options.buildNumber) add(`Build ${options.buildNumber}`);
   if (options.minimumOsVersion) add(`iOS ${options.minimumOsVersion}+`);
-  if (options.iconFile) add('New icon');
+  if (options.nativeIcon) add(options.nativeIcon.layered ? 'Layered icon' : 'Icon appearances');
+  else if (options.iconFile) add('New icon');
   if (options.stripExtensions) add('Strip extensions');
   if (options.enableFileSharing) add('Files sharing');
   if (options.removeSupportedDevices) add('Any device');
@@ -883,8 +886,26 @@ function restoreIconStatus() {
   state.iconStatusBackup = null;
 }
 
-async function setIcon(file) {
-  if (!file) return;
+function showNativeIcon(nativeIcon) {
+  state.nativeIcon = { ...nativeIcon, revision: state.iconReqId };
+  el.iconStatus.textContent = nativeIcon.layered ? 'Layered template icon' : 'Template icon appearances';
+  el.iconStatus.classList.remove('is-warn');
+  el.iconInfo.textContent = state.iconFile
+    ? 'Includes the template’s iOS icon appearances. The preview shows its default artwork.'
+    : 'Includes the template’s iOS icon appearances. This template has no preview image.';
+  el.iconRemove.hidden = false;
+  el.iconChooseLabel.textContent = 'Replace';
+}
+
+async function setIcon(file, nativeIcon = null) {
+  if (!file) {
+    if (nativeIcon) {
+      clearIcon({ silent: true });
+      showNativeIcon(nativeIcon);
+      onFormChange();
+    }
+    return;
+  }
   if (!state.meta) {
     showError('Load an .ipa first', 'Choose the app to patch before picking a custom icon.');
     return;
@@ -930,6 +951,7 @@ async function setIcon(file) {
   // From here on the preview, photo editor, presets and patchIpa() all see this
   // File — a standard PNG when the fallback decoder was needed.
   state.iconFile = iconFile;
+  state.nativeIcon = null;
   state.iconUrl = url;
   state.iconDims = dims;
 
@@ -951,6 +973,7 @@ async function setIcon(file) {
   el.iconInfo.textContent = warnings.length
     ? `${info}. Heads-up: ${warnings.join('; ')}.`
     : `${info}. Transparent areas become white; all iPhone & iPad sizes are generated.`;
+  if (nativeIcon) showNativeIcon(nativeIcon);
 
   bumpNewTile();
   onFormChange();
@@ -965,6 +988,7 @@ function clearIcon({ silent = false } = {}) {
   }
   if (state.iconUrl) URL.revokeObjectURL(state.iconUrl);
   state.iconFile = null;
+  state.nativeIcon = null;
   state.iconUrl = null;
   state.iconDims = null;
   el.iconPreviewImg.hidden = true;
@@ -998,10 +1022,11 @@ function editableIconSource() {
 
 function updateIconActions() {
   const canEdit = Boolean(state.meta) &&
-    (Boolean(state.iconFile) || (Boolean(state.meta.iconDataUrl) && state.metaIconOk));
+    (Boolean(state.iconFile) || (!state.nativeIcon && Boolean(state.meta.iconDataUrl) && state.metaIconOk));
   el.iconEdit.disabled = !canEdit || state.busy || state.editingIcon || state.decodingIcon;
   el.iconEdit.title = canEdit
-    ? (state.iconFile ? 'Crop, zoom or draw on your custom icon' : 'Start from the app’s current icon')
+    ? (state.nativeIcon ? 'Editing this preview creates a flat icon'
+      : state.iconFile ? 'Crop, zoom or draw on your custom icon' : 'Start from the app’s current icon')
     : 'Choose an image (or load an .ipa with a readable icon) to edit it';
 }
 
@@ -1054,7 +1079,7 @@ function updatePreview() {
   paintIcon($('.app-icon', el.hsOriginal), origIcon, origName);
   $('.hs-app__label', el.hsOriginal).textContent = origName;
 
-  paintIcon($('.app-icon', el.hsNew), state.iconUrl || origIcon, newName);
+  paintIcon($('.app-icon', el.hsNew), state.iconUrl || (state.nativeIcon ? null : origIcon), newName);
   $('.hs-app__label', el.hsNew).textContent = newName;
 
   el.hsOriginal.hidden = !sideBySide;
@@ -1322,9 +1347,17 @@ async function loadTemplate(file) {
     if (meta.iconDataUrl) {
       try { await loadImage(meta.iconDataUrl); iconOk = true; } catch { iconOk = false; }
     }
-    // Encrypted (FairPlay) IPAs are perfectly usable as templates: we only read
-    // Info.plist values and loose PNG icons, never the encrypted executable.
-    state.template = { source: 'ipa', meta, fileName: file.name, fileSize: file.size, iconOk };
+    let nativeIcon = null;
+    let nativeUnavailable = false;
+    if (meta.hasAssetsCar) {
+      try {
+        nativeIcon = await prepareTemplateIcon(buffer, state.file);
+      } catch {
+        nativeUnavailable = true;
+      }
+    }
+    state.template = { source: 'ipa', meta, fileName: file.name, fileSize: file.size,
+      iconOk, nativeIcon, nativeUnavailable };
     renderTemplateDialog();
     openTemplateDialog();
   } catch (err) {
@@ -1369,9 +1402,12 @@ function describeTemplateRow(key) {
         ? { available: true, text: 'Download this app’s App Store artwork as the custom icon' }
         : { available: false, text: 'This listing has no artwork' };
     }
-    if (!t.iconDataUrl) return { available: false, text: 'No readable icon in this .ipa (it only lives in Assets.car)' };
+    if (tpl.nativeIcon) return { available: true, text: tpl.nativeIcon.layered
+      ? 'Copy the layered icon with its iOS appearances' : 'Copy the default, dark and tinted icon artwork when available' };
+    if (!t.iconDataUrl) return { available: false, text: 'No compatible icon or preview image in this .ipa' };
     if (!tpl.iconOk) return { available: false, text: 'This .ipa’s icon is in a format browsers can’t decode' };
-    return { available: true, text: 'Use this .ipa’s icon as the custom icon' };
+    return { available: true, text: tpl.nativeUnavailable
+      ? 'Copy the flat image. This catalog could not be merged.' : 'Copy the default icon image' };
   }
 
   if (key === 'fileSharing') {
@@ -1532,7 +1568,7 @@ async function applyTemplate() {
         refreshTemplateRows();
         return;
       }
-    } else {
+    } else if (tpl.iconOk) {
       try {
         const t = tpl.meta;
         iconFile = dataUrlToFile(t.iconDataUrl, iconFilenameFor(t.appName || t.executableName));
@@ -1555,8 +1591,9 @@ async function applyTemplate() {
 
   closeTemplateDialog();
 
-  if (iconFile) {
-    await setIcon(iconFile); // also refreshes preview + pending changes
+  const nativeIcon = picked.includes('icon') ? tpl.nativeIcon : null;
+  if (iconFile || nativeIcon) {
+    await setIcon(iconFile, nativeIcon);
     flashed.push(el.iconPreviewImg.parentElement);
   }
 

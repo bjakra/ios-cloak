@@ -32,6 +32,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
+from .asset_catalog import NativeIcon, copy_catalog_icon
+
 __all__ = [
     "ICON_SPECS",
     "IpaError",
@@ -87,6 +89,7 @@ class PatchOptions:
     enable_file_sharing: bool = False
     remove_supported_devices: bool = False
     strip_code_signature: bool = True
+    native_icon: NativeIcon | None = None
 
 
 @dataclass
@@ -801,6 +804,35 @@ def inspect_ipa(ipa_path: str | Path) -> IpaMetadata:
     )
 
 
+def prepare_template_icon(template: Path, target: Path) -> NativeIcon | None:
+    """Prepare a localized archive edit without reading template executable bytes."""
+    def read_catalog(path):
+        with _open_zip(path) as archive:
+            names = archive.namelist()
+            app_dir = _find_app_dir(names)
+            info_name = app_dir + "Info.plist"
+            info = _load_plist(archive.read(info_name), info_name)
+            icon_name = ""
+            for key in ("CFBundleIcons", "CFBundleIcons~ipad"):
+                icons = info.get(key)
+                primary = icons.get("CFBundlePrimaryIcon") if isinstance(icons, dict) else None
+                if isinstance(primary, dict):
+                    icon_name = _as_str(primary.get("CFBundleIconName"))
+                if icon_name:
+                    break
+            car = app_dir + "Assets.car"
+            return icon_name or _as_str(info.get("CFBundleIconName")), archive.read(car) if car in names else None
+
+    name, donor = read_catalog(template)
+    if not name or donor is None:
+        return None
+    current_name, destination = read_catalog(target)
+    try:
+        return copy_catalog_icon(donor, destination, name, current_name)
+    except (ValueError, KeyError, IndexError, struct.error) as exc:
+        raise IpaError("The template icon catalog could not be merged.") from exc
+
+
 def patch_ipa(
     ipa_path: str | Path,
     output_path: str | Path,
@@ -934,7 +966,32 @@ def patch_ipa(
                 summary.append("UISupportedDevices not present")
 
         # --- Icon (2.5) ---------------------------------------------------- #
-        if icons:
+        native_icon = options.native_icon
+        if native_icon is not None:
+            replacements[app_dir + "Assets.car"] = native_icon.data
+            for key in ("CFBundleIcons", "CFBundleIcons~ipad"):
+                current = info.get(key)
+                info[key] = current if isinstance(current, dict) else {}
+                primary = info[key].get("CFBundlePrimaryIcon")
+                info[key]["CFBundlePrimaryIcon"] = primary if isinstance(primary, dict) else {}
+                info[key]["CFBundlePrimaryIcon"]["CFBundleIconName"] = native_icon.name
+                if icons:
+                    defaults = _ICONS_IPHONE if key == "CFBundleIcons" else _ICONS_IPAD
+                    files = defaults["CFBundlePrimaryIcon"]["CFBundleIconFiles"]
+                    info[key]["CFBundlePrimaryIcon"] = {
+                        "CFBundleIconName": native_icon.name,
+                        "CFBundleIconFiles": ["Cloak" + name for name in files],
+                    }
+            if "CFBundleIconName" in info:
+                info["CFBundleIconName"] = native_icon.name
+            if icons and "CFBundleIconFile" in info:
+                info["CFBundleIconFile"] = "CloakAppIcon60x60"
+            if icons and "CFBundleIconFiles" in info:
+                info["CFBundleIconFiles"] = ["CloakAppIcon60x60"]
+            for filename, data in icons.items():
+                replacements[app_dir + "Cloak" + filename] = data
+            summary.append("Copied layered template icon" if native_icon.layered else "Copied template icon appearances")
+        elif icons:
             for key in ("CFBundleIconName", "CFBundleIconFile", "CFBundleIconFiles"):
                 info.pop(key, None)
             info["CFBundleIcons"] = copy.deepcopy(_ICONS_IPHONE)

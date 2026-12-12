@@ -30,8 +30,10 @@ from PySide6.QtWidgets import (
 )
 
 from ios_cloak.appstore import AppStoreApp, search_app_store, download_artwork
+from ios_cloak.asset_catalog import NativeIcon
 from ios_cloak.core import (
-    IpaMetadata, PatchOptions, PatchResult, inspect_ipa, patch_ipa, register_optional_image_plugins,
+    IpaError, IpaMetadata, PatchOptions, PatchResult, inspect_ipa, patch_ipa, prepare_template_icon,
+    register_optional_image_plugins,
 )
 from ios_cloak.preset import (
     Preset, PresetError, delete_named_preset, icon_file_to_png, list_saved_presets,
@@ -303,7 +305,7 @@ class CopySettingsDialog(QDialog):
             choice.toggled.connect(self._update_choices)
             self.fields[key] = choice
             if key == "icon":
-                value = "Available" if value else "Unavailable"
+                value = value if isinstance(value, str) and value else ("Available" if value else "Unavailable")
             elif isinstance(value, bool):
                 value = "On" if value else "Off"
             form.addRow(choice, _text(value or "—", wrap=True))
@@ -880,6 +882,7 @@ class IpaEditor(QMainWindow):
         self._ipa_path: Path | None = None
         self._metadata: IpaMetadata | None = None
         self._icon_path: Path | None = None
+        self._native_icon: NativeIcon | None = None
         self._icon_temp: TemporaryDirectory | None = None
         self._native_style = QApplication.style().name()
         self._theme = "System"
@@ -1153,10 +1156,11 @@ class IpaEditor(QMainWindow):
         ):
             widget.setEnabled(ready)
         has_icon = self._icon_path is not None or (
-            self._metadata is not None and self._metadata.icon_bytes is not None
+            self._native_icon is None and self._metadata is not None and self._metadata.icon_bytes is not None
         )
         self.edit_icon.setEnabled(ready and has_icon)
-        self.clear_icon.setEnabled(ready and self._icon_path is not None)
+        self.edit_icon.setToolTip("Editing this preview creates a flat icon." if self._native_icon else "")
+        self.clear_icon.setEnabled(ready and (self._icon_path is not None or self._native_icon is not None))
 
     def _select_preset(self) -> None:
         self._refresh_controls()
@@ -1390,28 +1394,48 @@ class IpaEditor(QMainWindow):
         if not filename:
             return
         path = Path(filename)
+        target = self._ipa_path
         self.status.setText("Inspecting template IPA…")
+
+        def inspect_template(_report: Progress):
+            metadata, preview = _inspect_with_preview(path)
+            native_icon, incompatible = None, False
+            if target is not None and metadata.has_assets_car:
+                try:
+                    native_icon = prepare_template_icon(path, target)
+                except IpaError:
+                    incompatible = True
+            return metadata, preview, native_icon, incompatible
+
         self._run_job(
-            lambda _report: _inspect_with_preview(path),
+            inspect_template,
             lambda result: self._show_template(path, *result),
             "Could not inspect template IPA",
         )
 
-    def _show_template(self, path: Path, metadata: IpaMetadata, preview: Image.Image | None) -> None:
+    def _show_template(
+        self, path: Path, metadata: IpaMetadata, preview: Image.Image | None,
+        native_icon: NativeIcon | None, incompatible: bool,
+    ) -> None:
         self.status.setText("Ready to patch.")
         assets = "Assets.car present" if metadata.has_assets_car else "Assets.car absent"
         notes = (f"{metadata.plugins_count} PlugIns · {metadata.watch_count} Watch apps · {assets}",)
         if getattr(metadata, "is_encrypted", False):
             notes = ("Encrypted — template OK", *notes)
+        icon = ""
+        if native_icon is not None:
+            icon = "Layered icon and its iOS appearances" if native_icon.layered else "Icon with appearance variants"
+        elif preview is not None:
+            icon = "Flat image. The catalog could not be merged." if incompatible else "Default icon image"
         values = {
-            "app_name": metadata.app_name, "bundle_id": metadata.bundle_id, "icon": preview is not None,
+            "app_name": metadata.app_name, "bundle_id": metadata.bundle_id, "icon": icon,
             "version": metadata.version, "build_number": metadata.build_number,
             "minimum_os_version": metadata.minimum_os_version, "enable_file_sharing": metadata.file_sharing_enabled,
         }
         source = _CopySource("Copy from Template IPA", path.name, values, preview, notes)
         selection, suffix = self._select_fields(source)
         artwork = (metadata.icon_bytes, preview) if metadata.icon_bytes is not None and preview is not None else None
-        self._copy_settings(source, selection, suffix, artwork)
+        self._copy_settings(source, selection, suffix, artwork, native_icon)
 
     def _search_app_store(self) -> None:
         dialog = AppStoreDialog(self, self._jobs)
@@ -1454,6 +1478,7 @@ class IpaEditor(QMainWindow):
     def _copy_settings(
         self, source: _CopySource, selection: set[str], suffix: bool,
         artwork: tuple[bytes, Image.Image] | None = None,
+        native_icon: NativeIcon | None = None,
     ) -> None:
         if not selection:
             return
@@ -1463,6 +1488,12 @@ class IpaEditor(QMainWindow):
             except OSError as exc:
                 self._error("Could not save copied icon", str(exc))
                 return
+        if "icon" in selection and native_icon is not None:
+            if artwork is None:
+                self._clear_icon()
+            self._native_icon = native_icon
+            self.icon_name.setText("Layered template icon" if native_icon.layered else "Template icon appearances")
+            self._refresh_controls()
         for key in selection:
             if key in self.fields:
                 value = str(source.values[key])
@@ -1521,6 +1552,7 @@ class IpaEditor(QMainWindow):
 
     def _show_replacement_icon(self, path: Path, preview: Image.Image, name: str | None = None) -> None:
         self._icon_path = path
+        self._native_icon = None
         self.icon_name.setText(name or path.name)
         self.replacement_preview.set_image(preview)
         self.status.setText("Ready to patch.")
@@ -1528,6 +1560,7 @@ class IpaEditor(QMainWindow):
 
     def _clear_icon(self) -> None:
         self._icon_path = None
+        self._native_icon = None
         self.icon_name.setText("No replacement icon")
         self.replacement_preview.set_image(None)
         self._refresh_controls()
@@ -1558,6 +1591,7 @@ class IpaEditor(QMainWindow):
             build_number=fields["build_number"],
             minimum_os_version=fields["minimum_os_version"],
             icon_path=self._icon_path,
+            native_icon=self._native_icon,
             strip_extensions=self.options["strip_extensions"].isChecked(),
             enable_file_sharing=self.options["enable_file_sharing"].isChecked(),
             remove_supported_devices=self.options["remove_supported_devices"].isChecked(),
