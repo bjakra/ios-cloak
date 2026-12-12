@@ -1570,14 +1570,6 @@ body.is-dragging .drag-overlay { opacity: 1; visibility: visible; }
   100% { box-shadow: 0 0 0 4px transparent; }
 }
 
-/* ---------- Footer ---------- */
-.site-footer {
-  padding: 24px 0 calc(28px + var(--safe-b));
-  border-top: 1px solid var(--border);
-  font-size: 13px;
-  color: var(--text-3);
-  text-align: center;
-}
 .noscript {
   position: fixed;
   left: 16px; right: 16px; bottom: 16px;
