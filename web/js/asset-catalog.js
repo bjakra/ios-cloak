@@ -17,7 +17,6 @@ const ICON_LAYOUTS = new Set([12, 1010, 1019]);
 const LAYER_LAYOUTS = new Set([0, 9, 1000, 1009, 1020, 1021]);
 const STORES = new Set(['CARHEADER', 'KEYFORMAT', 'EXTENDED_METADATA', 'FACETKEYS',
   'APPEARANCEKEYS', 'RENDITIONS', 'BITMAPKEYS']);
-const EMPTY = new Uint8Array();
 
 function compareBytes(a, b) {
   for (let i = 0; i < Math.min(a.length, b.length); i++) {
@@ -177,46 +176,77 @@ function mergeKeyFormat(before, extra) {
   return attrs;
 }
 
-function writeTree(store, name, rows, keySize) {
+/** Split `items` into the fewest runs of at most `most`, as evenly as possible. */
+function evenChunks(items, most) {
+  const parts = Math.ceil(items.length / most);
+  const size = Math.floor(items.length / parts);
+  const extra = items.length % parts;
+  const chunks = [];
+  for (let i = 0, start = 0; i < parts; i++) {
+    const end = start + size + (i < extra ? 1 : 0);
+    chunks.push(items.slice(start, end));
+    start = end;
+  }
+  return chunks;
+}
+
+/**
+ * Write `rows` as a new B+ tree laid out the way actool writes it.
+ * Every node is (isLeaf u16, count u16, forward u32, backward u32), then `count`
+ * (value, key) block pairs and one more u32: zero in leaves, and in index nodes the
+ * last child, which has no separator key. Index nodes therefore hold count + 1
+ * children, keyed by the last key of each child but the last. Trees with a fixed
+ * `keySize` (RENDITIONS) also store a copy of every node key after that u32, and
+ * CoreUI looks renditions up through those inline copies.
+ */
+function writeTree(store, name, rows, keySize = 0) {
   const header = named(store, name).slice();
   const bufferSize = u32(header, 12);
   requireCar(bufferSize >= 64 && bufferSize <= 65536 && rows.length);
-  const limit = Math.min(256, Math.floor((bufferSize - 12) / 8));
+  const limit = Math.min(256, Math.floor((bufferSize - 16) / 8));
   const add = (data) => store.blocks.push(data) - 1;
-  let pairs = rows.map(([key, data]) => [add(data), typeof key === 'number' ? key : add(key)]);
-  let leaves = true;
-  do {
-    const nodes = [];
-    let prior = 0;
-    for (let i = 0; i < pairs.length; i += limit) {
-      const part = pairs.slice(i, i + limit);
-      const block = new Uint8Array(bufferSize);
-      const dv = view(block);
-      dv.setUint16(0, Number(leaves));
-      dv.setUint16(2, part.length);
-      const id = add(block);
-      if (leaves && prior) {
-        view(store.blocks[prior]).setUint32(4, id);
-        dv.setUint32(8, prior);
-      }
-      prior = id;
-      part.forEach(([value, key], j) => {
-        dv.setUint32(12 + j * 8, value);
-        dv.setUint32(16 + j * 8, key);
-      });
-      nodes.push([id, part.at(-1)[1]]);
+  const node = (leaf, entries, trailing = 0) => {
+    const block = new Uint8Array(bufferSize + entries.length * keySize);
+    const dv = view(block);
+    dv.setUint16(0, leaf);
+    dv.setUint16(2, entries.length);
+    entries.forEach(([value, key], j) => {
+      dv.setUint32(12 + j * 8, value);
+      dv.setUint32(16 + j * 8, key);
+    });
+    const tail = 12 + entries.length * 8;
+    dv.setUint32(tail, trailing);
+    if (keySize) entries.forEach(([, , keyBytes], j) => block.set(keyBytes, tail + 4 + j * keySize));
+    return add(block);
+  };
+  const entries = rows.map(([key, data]) => {
+    if (typeof key === 'number') return [add(data), key, null];
+    requireCar(!keySize || key.length === keySize);
+    return [add(data), add(key), key];
+  });
+  let level = [];
+  let previous = 0;
+  for (const part of evenChunks(entries, limit)) {
+    const id = node(1, part);
+    if (previous) {
+      view(store.blocks[previous]).setUint32(4, id);
+      view(store.blocks[id]).setUint32(8, previous);
     }
-    pairs = nodes;
-    leaves = false;
-  } while (pairs.length > 1);
-  view(header).setUint32(8, pairs[0][0]);
+    previous = id;
+    level.push([id, ...part.at(-1).slice(1)]);
+  }
+  while (level.length > 1) {
+    level = evenChunks(level, limit + 1).map((group) =>
+      [node(0, group.slice(0, -1), group.at(-1)[0]), ...group.at(-1).slice(1)]);
+  }
+  view(header).setUint32(8, level[0][0]);
   view(header).setUint32(16, rows.length);
   if (keySize) view(header).setUint32(21, keySize);
   store.blocks[store.names.get(name)] = header;
 }
 
 function writeStore(store) {
-  let pos = 128;
+  let pos = 512; // actool leaves the first 512 bytes for the header
   const padd = (n) => Math.ceil(n / 16) * 16;
   const offsets = store.blocks.map((block) => {
     if (!block.length) return 0;
@@ -242,19 +272,25 @@ function writeStore(store) {
   return out;
 }
 
-function copyAppearances(target, source, icon) {
-  const appearanceIds = new Set(icon.renditions.map((r) => r.tokens.get(7) || 0));
-  const rows = new Map(target.appearances.map(([key, value]) => [text(key), [key, value]]));
-  const byId = new Map(target.appearances.map(([key, value]) => [le16(value), text(key)]));
-  for (const [key, value] of source.appearances) {
+function mergeAppearances(source, target) {
+  const rows = new Map(source.appearances.map(([key, value]) => [text(key), [key, value]]));
+  const byId = new Map(source.appearances.map(([key, value]) => [le16(value), text(key)]));
+  for (const [key, value] of target.appearances) {
     const id = le16(value);
-    if (!appearanceIds.has(id)) continue;
     const name = text(key);
     requireCar(!byId.has(id) || byId.get(id) === name);
     requireCar(!rows.has(name) || le16(rows.get(name)[1]) === id);
     rows.set(name, [key, value]);
   }
   return [...rows.values()].sort(([a], [b]) => compareBytes(a, b));
+}
+
+/** Combine two per-identifier attribute masks written with the same key format. */
+function bitmapUnion(a, b) {
+  requireCar(a.length === b.length && compareBytes(a.subarray(0, 16), b.subarray(0, 16)) === 0);
+  const out = a.slice();
+  for (let i = 16; i < a.length; i += 4) view(out).setUint32(i, (le32(a, i) | le32(b, i)) >>> 0, true);
+  return out;
 }
 
 function packKey(tokens, attrs) {
@@ -280,54 +316,81 @@ function remapBitmap(data, before, attrs) {
 }
 
 /** Return a catalog that preserves target assets and adds the named template icon. */
+/**
+ * Give `targetBytes` the template's icon `name` by building on the template's catalog.
+ *
+ * On device, iOS only rendered the layered icon when the template's complete catalog
+ * came along: a correctly written catalog holding just the icon's renditions stayed
+ * flat. So the result is the template's catalog plus every asset of the target except
+ * its old primary icon. The target's assets win any name, identifier or rendition key
+ * clash (such as packed image atlases), so the app keeps working; the template's icon
+ * may never be displaced. Without a target, the template's catalog is returned
+ * unchanged as the portable form that presets store.
+ */
 export function copyCatalogIcon(sourceBytes, targetBytes, name, currentName) {
   const source = readCatalog(sourceBytes);
   const icon = iconAssets(source, name);
   if (!icon) return null;
-  const target = targetBytes ? readCatalog(targetBytes) : { ...source, facets: [], renditions: [], bitmap: [], appearances: [] };
   const platform = (catalog) => text(named(catalog.store, 'EXTENDED_METADATA').subarray(516, 772));
-  requireCar(platform(source) === 'ios' && platform(target) === 'ios');
-  const attrs = mergeKeyFormat(target.attrs, source.attrs);
-  requireCar(attrs.length === target.attrs.length || [...target.store.names.keys()].every((n) => STORES.has(n)));
-  requireCar(targetBytes || [...source.store.names.keys()].every((n) => STORES.has(n)));
-  const replaceable = target.facets.find((f) => f.name === name && f.id === icon.main.id);
-  let replacedIds = new Set();
-  if (replaceable) {
-    requireCar((!currentName || name === currentName) &&
-      target.renditions.filter((r) => r.id === replaceable.id).every((r) => ICON_LAYOUTS.has(r.layout)));
-    replacedIds = iconAssets(target, name)?.ids ?? new Set([replaceable.id]);
+  requireCar(platform(source) === 'ios');
+  if (!targetBytes) return { data: sourceBytes.slice(), name, layered: icon.layered };
+  const target = readCatalog(targetBytes);
+  requireCar(platform(target) === 'ios' && [...target.store.names.keys()].every((n) => STORES.has(n)));
+
+  const replaced = new Set();
+  for (const old of new Set([name, currentName].filter(Boolean))) {
+    const facet = target.facets.find((f) => f.name === old);
+    if (!facet) continue;
+    requireCar(target.renditions.filter((r) => r.id === facet.id).every((r) => ICON_LAYOUTS.has(r.layout)));
+    for (const id of iconAssets(target, old)?.ids ?? [facet.id]) replaced.add(id);
   }
-  const kept = target.facets.filter((f) => !replacedIds.has(f.id));
-  const keptNames = new Set(kept.map((f) => f.name));
-  requireCar(icon.facets.every((f) => !keptNames.has(f.name)) &&
-    target.renditions.every((r) => replacedIds.has(r.id) || !icon.ids.has(r.id)));
-  const store = { ...target.store, blocks: target.store.blocks.slice() };
-  if (!targetBytes) {
-    // Drop donor resources that aren't needed by the extracted icon.
-    const namedBlocks = new Set(store.names.values());
-    store.blocks = store.blocks.map((block, index) => namedBlocks.has(index) ? block : EMPTY);
+  const added = target.facets.filter((f) => !replaced.has(f.id));
+  const addedNames = new Set(added.map((f) => f.name));
+  const addedIds = new Set(added.map((f) => f.id));
+  const iconNames = new Set(icon.facets.map((f) => f.name));
+  requireCar(added.every((f) => !iconNames.has(f.name) && !icon.ids.has(f.id)));
+  const dropped = new Set(source.facets.filter((f) => addedNames.has(f.name) || addedIds.has(f.id)).map((f) => f.id));
+  const facets = [...source.facets.filter((f) => !dropped.has(f.id)), ...added]
+    .map((f) => [f.key, f.data]).sort(([a], [b]) => compareBytes(a, b));
+
+  const attrs = mergeKeyFormat(source.attrs, target.attrs);
+  requireCar(attrs.length === source.attrs.length || [...source.store.names.keys()].every((n) => STORES.has(n)));
+  const renditions = new Map();
+  const slot = (key) => String.fromCharCode(...key);
+  for (const r of source.renditions) {
+    if (dropped.has(r.id)) continue;
+    const key = packKey(r.tokens, attrs);
+    renditions.set(slot(key), [key, r]);
   }
-  const facets = [...kept, ...icon.facets].map((f) => [f.key, f.data]).sort(([a], [b]) => compareBytes(a, b));
-  const renditions = [...target.renditions.filter((r) => !replacedIds.has(r.id)), ...icon.renditions]
-    .map((r) => [packKey(r.tokens, attrs), r.data]).sort(([a], [b]) => compareBytes(a, b));
-  const bitmap = [
-    ...target.bitmap.filter(([id]) => !replacedIds.has(id))
-      .map(([id, data]) => [id, remapBitmap(data, target.attrs, attrs)]),
-    ...source.bitmap.filter(([id]) => icon.ids.has(id))
-      .map(([id, data]) => [id, remapBitmap(data, source.attrs, attrs)]),
-  ].sort(([a], [b]) => a - b);
+  for (const r of target.renditions) {
+    if (replaced.has(r.id)) continue;
+    const key = packKey(r.tokens, attrs);
+    requireCar(!icon.ids.has(renditions.get(slot(key))?.[1].id));
+    renditions.set(slot(key), [key, r]);
+  }
+  const rows = [...renditions.values()].map(([key, r]) => [key, r.data]).sort(([a], [b]) => compareBytes(a, b));
+
+  const bitmap = new Map(source.bitmap.filter(([id]) => !dropped.has(id))
+    .map(([id, data]) => [id, remapBitmap(data, source.attrs, attrs)]));
+  for (const [id, data] of target.bitmap) {
+    if (replaced.has(id)) continue;
+    const remapped = remapBitmap(data, target.attrs, attrs);
+    bitmap.set(id, bitmap.has(id) ? bitmapUnion(bitmap.get(id), remapped) : remapped);
+  }
+
+  const store = { ...source.store, blocks: source.store.blocks.slice() };
   writeTree(store, 'FACETKEYS', facets);
-  writeTree(store, 'APPEARANCEKEYS', copyAppearances(target, source, icon));
-  writeTree(store, 'RENDITIONS', renditions, attrs.length * 2);
-  writeTree(store, 'BITMAPKEYS', bitmap);
+  writeTree(store, 'APPEARANCEKEYS', mergeAppearances(source, target));
+  writeTree(store, 'RENDITIONS', rows, attrs.length * 2);
+  writeTree(store, 'BITMAPKEYS', [...bitmap].sort(([a], [b]) => a - b));
   const format = new Uint8Array(12 + attrs.length * 4);
   format.set(encoder.encode('tmfk'));
   view(format).setUint32(8, attrs.length, true);
   attrs.forEach((a, i) => view(format).setUint32(12 + i * 4, a, true));
   store.blocks[store.names.get('KEYFORMAT')] = format;
-  const header = target.header.slice();
-  view(header).setUint32(4, Math.max(le32(target.header, 4), le32(source.header, 4)), true);
-  view(header).setUint32(16, renditions.length, true);
+  const header = source.header.slice();
+  view(header).setUint32(4, Math.max(le32(source.header, 4), le32(target.header, 4)), true);
+  view(header).setUint32(16, rows.length, true);
   store.blocks[store.names.get('CARHEADER')] = header;
   return { data: writeStore(store), name, layered: icon.layered };
 }

@@ -1,4 +1,4 @@
-"""Copy native app icon renditions between CoreUI BOM stores."""
+"""Give an app a template IPA's native icon by merging CoreUI asset catalogs (BOM stores)."""
 
 from dataclasses import dataclass
 from struct import iter_unpack, pack, pack_into, unpack_from
@@ -31,6 +31,17 @@ def _require(condition: bool) -> None:
 
 def _number(data, offset=0, fmt=">I"):
     return unpack_from(fmt, data, offset)[0]
+
+
+def _even_chunks(items, most):
+    """Split ``items`` into the fewest runs of at most ``most``, as evenly as possible."""
+    parts = -(-len(items) // most)
+    size, extra = divmod(len(items), parts)
+    start = 0
+    for i in range(parts):
+        end = start + size + (i < extra)
+        yield items[start:end]
+        start = end
 
 
 def _identifier(tokens):
@@ -88,43 +99,62 @@ class _Store:
         return rows
 
     def write_tree(self, name, rows, key_size=0):
+        """Write ``rows`` as a new B+ tree laid out the way actool writes it.
+
+        Every node is ``(isLeaf u16, count u16, forward u32, backward u32)`` followed by
+        ``count`` ``(value, key)`` block pairs and one more u32: zero in leaves, and in
+        index nodes the last child, which has no separator key. Index nodes therefore
+        hold ``count + 1`` children, keyed by the last key of each child but the last.
+        Trees with a fixed ``key_size`` (RENDITIONS) also store a copy of every node key
+        after that u32, and CoreUI looks renditions up through those inline copies.
+        """
         header = bytearray(self.named(name))
         size = _number(header, 12)
         _require(64 <= size <= 65536 and bool(rows))
-        limit = min(256, (size - 12) // 8)
+        limit = min(256, (size - 16) // 8)
 
         def add(block):
             self.blocks.append(block)
             return len(self.blocks) - 1
 
-        pairs = [(add(value), key if isinstance(key, int) else add(key)) for key, value in rows]
-        leaf = True
-        while True:
-            nodes = []
-            previous = 0
-            for i in range(0, len(pairs), limit):
-                part = pairs[i:i + limit]
-                block = bytearray(size)
-                index = add(block)
-                pack_into(">HHII", block, 0, leaf, len(part), 0, previous if leaf else 0)
-                if leaf and previous:
-                    pack_into(">I", self.blocks[previous], 4, index)
-                previous = index
-                for j, (value, key) in enumerate(part):
-                    pack_into(">II", block, 12 + j * 8, value, key)
-                nodes.append((index, part[-1][1]))
-            if len(nodes) == 1:
-                break
-            pairs = nodes
-            leaf = False
-        pack_into(">I", header, 8, nodes[0][0])
+        def node(leaf, entries, trailing=0):
+            count = len(entries)
+            block = bytearray(size + count * key_size)
+            pack_into(">HH", block, 0, leaf, count)
+            for j, (value, key, _) in enumerate(entries):
+                pack_into(">II", block, 12 + j * 8, value, key)
+            tail = 12 + count * 8
+            pack_into(">I", block, tail, trailing)
+            for j, (_, _, key_bytes) in enumerate(entries if key_size else ()):
+                block[tail + 4 + j * key_size:tail + 4 + (j + 1) * key_size] = key_bytes
+            return add(block)
+
+        entries = []
+        for key, value in rows:
+            if isinstance(key, int):
+                entries.append((add(value), key, None))
+            else:
+                _require(not key_size or len(key) == key_size)
+                entries.append((add(value), add(key), bytes(key)))
+        level, previous = [], 0
+        for part in _even_chunks(entries, limit):
+            index = node(1, part)
+            if previous:
+                pack_into(">I", self.blocks[previous], 4, index)
+                pack_into(">I", self.blocks[index], 8, previous)
+            previous = index
+            level.append((index,) + part[-1][1:])
+        while len(level) > 1:
+            level = [(node(0, group[:-1], group[-1][0]),) + group[-1][1:]
+                     for group in _even_chunks(level, limit + 1)]
+        pack_into(">I", header, 8, level[0][0])
         pack_into(">I", header, 16, len(rows))
         if key_size:
             pack_into(">I", header, 21, key_size)
         self.blocks[self.names[name]] = header
 
     def encode(self) -> bytes:
-        output = bytearray(128)
+        output = bytearray(512)  # actool leaves the first 512 bytes for the header
         index = bytearray(pack(">I", len(self.blocks)))
 
         def append(block):
@@ -251,61 +281,87 @@ def _icon_assets(source, main):
     return primary_id, layered, selected, identifiers, renditions
 
 
+def _bitmap_union(a, b) -> bytes:
+    """Combine two per-identifier attribute masks written with the same key format."""
+    _require(len(a) == len(b) and bytes(a[:16]) == bytes(b[:16]))
+    masks = (x | y for (x,), (y,) in zip(iter_unpack("<I", a[16:]), iter_unpack("<I", b[16:])))
+    return bytes(a[:16]) + b"".join(pack("<I", mask) for mask in masks)
+
+
 def copy_catalog_icon(source_bytes: bytes, target_bytes: bytes | None, name: str,
                       current_name: str) -> NativeIcon | None:
+    """Give ``target`` the template's icon ``name`` by building on the template's catalog.
+
+    On device, iOS only rendered the layered icon when the template's complete catalog
+    came along: a correctly written catalog holding just the icon's renditions stayed
+    flat. So the result is the template's catalog plus every asset of the target except
+    its old primary icon. The target's assets win any name, identifier or rendition key
+    clash (such as packed image atlases), so the app keeps working; the template's icon
+    may never be displaced. Without a target, the template's catalog is returned
+    unchanged as the portable form that presets store.
+    """
     source = _Catalog(source_bytes)
-    main = name.encode("utf-8")
-    icon = _icon_assets(source, main)
+    icon = _icon_assets(source, name.encode("utf-8"))
     if icon is None:
         return None
-    primary_id, layered, selected, identifiers, renditions = icon
-    target = _Catalog(target_bytes if target_bytes is not None else source_bytes)
-    store = target.store
-    attrs = _merge_attrs(target.attrs, source.attrs)
+    _, layered, selected, identifiers, _ = icon
     if target_bytes is None:
-        _require(set(store.names) <= _STORES)
-        named = set(store.names.values())
-        store.blocks = [block if i in named else b"" for i, block in enumerate(store.blocks)]
-        target.renditions, target.facets, target.bitmap, target.appearances = [], {}, {}, {}
-    elif attrs != target.attrs:
-        _require(set(store.names) <= _STORES)
+        return NativeIcon(bytes(source_bytes), name, layered)
+    target = _Catalog(target_bytes)
+    _require(set(target.store.names) <= _STORES)
 
-    if main in target.facets:
-        _require((not current_name or current_name == name) and target.facets[main][1] == primary_id and
-                 all(r.layout in _ICON_LAYOUTS for r in target.renditions if r.id == primary_id))
-        old_icon = _icon_assets(target, main)
-        removed = old_icon[3] if old_icon is not None else {primary_id}
-        target.facets = {key: pair for key, pair in target.facets.items() if pair[1] not in removed}
-        target.renditions = [r for r in target.renditions if r.id not in removed]
-        for identifier in removed:
-            target.bitmap.pop(identifier, None)
-    _require(not selected.keys() & target.facets.keys() and
-             all(r.id not in identifiers for r in target.renditions))
+    replaced = set()
+    for old in {name, current_name} - {""}:
+        key = old.encode("utf-8")
+        if key in target.facets:
+            old_id = target.facets[key][1]
+            _require(all(r.layout in _ICON_LAYOUTS for r in target.renditions if r.id == old_id))
+            old_icon = _icon_assets(target, key)
+            replaced |= old_icon[3] if old_icon is not None else {old_id}
+    added = {key: pair for key, pair in target.facets.items() if pair[1] not in replaced}
+    added_ids = {identifier for _, identifier in added.values()}
+    _require(not added.keys() & selected.keys() and not added_ids & identifiers)
+    dropped = {identifier for key, (_, identifier) in source.facets.items()
+               if key in added or identifier in added_ids}
+    facets = {key: pair for key, pair in source.facets.items() if pair[1] not in dropped} | added
 
-    appearance_ids = {r.tokens.get(7, 0) for r in renditions}
-    appearance_names = {_number(value, fmt="<H"): key for key, value in target.appearances.items()}
-    for key, value in source.appearances.items():
+    attrs = _merge_attrs(source.attrs, target.attrs)
+    if attrs != source.attrs:
+        _require(set(source.store.names) <= _STORES)
+
+    def rendition_key(r):
+        return pack(f"<{len(attrs)}H", *(r.tokens.get(attr, 0) for attr in attrs))
+
+    renditions = {rendition_key(r): r for r in source.renditions if r.id not in dropped}
+    for r in target.renditions:
+        if r.id in replaced:
+            continue
+        key = rendition_key(r)
+        _require(key not in renditions or renditions[key].id not in identifiers)
+        renditions[key] = r
+
+    appearances = dict(source.appearances)
+    names_by_id = {_number(value, fmt="<H"): key for key, value in appearances.items()}
+    for key, value in target.appearances.items():
         aid = _number(value, fmt="<H")
-        if aid in appearance_ids:
-            _require(appearance_names.get(aid, key) == key and
-                     _number(target.appearances.get(key, value), fmt="<H") == aid)
-            target.appearances[key] = value
+        _require(names_by_id.get(aid, key) == key and _number(appearances.get(key, value), fmt="<H") == aid)
+        appearances[key] = value
 
-    facet_rows = sorted((key, value) for key, (value, _) in (target.facets | selected).items())
-    rendition_rows = sorted(
-        ((pack(f"<{len(attrs)}H", *(r.tokens.get(attr, 0) for attr in attrs)), r.data)
-         for r in target.renditions + renditions), key=lambda row: row[0],
-    )
-    bitmap = {key: _remap_bitmap(data, target.attrs, attrs) for key, data in target.bitmap.items()}
-    bitmap.update({key: _remap_bitmap(data, source.attrs, attrs)
-                   for key, data in source.bitmap.items() if key in identifiers})
-    store.write_tree("FACETKEYS", facet_rows)
-    store.write_tree("APPEARANCEKEYS", sorted(target.appearances.items()))
-    store.write_tree("RENDITIONS", rendition_rows, len(attrs) * 2)
+    bitmap = {key: _remap_bitmap(data, source.attrs, attrs)
+              for key, data in source.bitmap.items() if key not in dropped}
+    for key, data in target.bitmap.items():
+        if key not in replaced:
+            data = _remap_bitmap(data, target.attrs, attrs)
+            bitmap[key] = _bitmap_union(bitmap[key], data) if key in bitmap else data
+
+    store = source.store
+    store.write_tree("FACETKEYS", sorted((key, value) for key, (value, _) in facets.items()))
+    store.write_tree("APPEARANCEKEYS", sorted(appearances.items()))
+    store.write_tree("RENDITIONS", sorted((key, r.data) for key, r in renditions.items()), len(attrs) * 2)
     store.write_tree("BITMAPKEYS", sorted(bitmap.items()))
     store.blocks[store.names["KEYFORMAT"]] = pack(f"<4s{2 + len(attrs)}I", b"tmfk", 0, len(attrs), *attrs)
-    header = bytearray(target.header)
-    pack_into("<I", header, 4, max(_number(target.header, 4, "<I"), _number(source.header, 4, "<I")))
-    pack_into("<I", header, 16, len(rendition_rows))
+    header = bytearray(source.header)
+    pack_into("<I", header, 4, max(_number(source.header, 4, "<I"), _number(target.header, 4, "<I")))
+    pack_into("<I", header, 16, len(renditions))
     store.blocks[store.names["CARHEADER"]] = header
     return NativeIcon(store.encode(), name, layered)
